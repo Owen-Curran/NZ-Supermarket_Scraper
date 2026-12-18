@@ -174,7 +174,7 @@ class CloudflareBypassTests(unittest.TestCase):
             clock_fn=lambda: flow.now,
         )
 
-    def test_managed_403_waits_then_reloads_normal_html(self) -> None:
+    def test_managed_403_waits_then_uses_cleared_html(self) -> None:
         flow = ChallengeFlow()
         page = FakePage(flow)
         context = FakeContext(page)
@@ -190,7 +190,7 @@ class CloudflareBypassTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, NORMAL_HTML)
         self.assertEqual(final_url, "https://nelsoncity.store.freshchoice.co.nz/category/bakery")
-        self.assertEqual(flow.attempts, 2)
+        self.assertEqual(flow.attempts, 1)
         self.assertFalse(page.closed)
 
     def test_xml_reload_returns_raw_body_not_chrome_xml_viewer(self) -> None:
@@ -263,6 +263,42 @@ class CloudflareBypassTests(unittest.TestCase):
 
         self.assertEqual(len(context.pages), 1)
         self.assertFalse(page.closed)
+
+    def test_in_page_fetch_uses_existing_page_and_browser_headers(self) -> None:
+        requests: List[tuple] = []
+
+        class PageWithFetch(FakePage):
+            url = "https://nelsoncity.store.freshchoice.co.nz/"
+
+            def evaluate(self, script: str, argument: str) -> Dict[str, object]:
+                requests.append((script, argument))
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "url": argument,
+                    "text": NORMAL_HTML,
+                }
+
+        flow = ChallengeFlow()
+        page = PageWithFetch(flow)
+        scraper = self.build_scraper(flow)
+        url = "https://nelsoncity.store.freshchoice.co.nz/category/bakery"
+
+        status, body, final_url = scraper._fetch_url(
+            "nelsoncity",
+            url,
+            FakeContext(page),
+            wait_for_products=False,
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body, NORMAL_HTML)
+        self.assertEqual(final_url, url)
+        self.assertEqual(flow.attempts, 0)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0][1], url)
+        self.assertIn('"Accept":', requests[0][0])
+        self.assertIn('"Sec-Fetch-Mode": "navigate"', requests[0][0])
 
     def test_regular_403_still_triggers_store_level_backoff(self) -> None:
         flow = ChallengeFlow(regular_403=True)

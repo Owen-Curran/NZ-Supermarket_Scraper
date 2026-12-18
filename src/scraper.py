@@ -54,6 +54,31 @@ _CHALLENGE_POLL_SECONDS = 0.5
 _TURNSTILE_FIRST_CLICK_SECONDS = 3.0
 _TURNSTILE_CLICK_INTERVAL_SECONDS = 5.0
 _CHALLENGE_LOAD_ATTEMPTS = 3
+_IN_PAGE_FETCH_JS = """
+async (url) => {
+  try {
+    const response = await fetch(url, {
+      credentials: "include",
+      redirect: "follow",
+      headers: {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-User": "?1",
+        "Sec-Fetch-Site": "none",
+      },
+    });
+    return {
+      ok: true,
+      status: response.status,
+      url: response.url,
+      text: await response.text(),
+    };
+  } catch (error) {
+    return {ok: false, error: String(error)};
+  }
+}
+"""
 
 _CORE_FOOD_DEPARTMENTS = frozenset(
     {
@@ -624,6 +649,7 @@ class MyfoodlinkScraper:
         self._page: Optional[Any] = None
         self._temporary_profile_dir: Optional[Path] = None
         self._challenge_diag_seq = 0
+        self._in_page_fetch_notified = False
 
     def __enter__(self) -> "MyfoodlinkScraper":
         return self
@@ -823,9 +849,12 @@ class MyfoodlinkScraper:
             )
             if not still_challenged:
                 logger.info(
-                    "Cloudflare challenge cleared after %.1fs at %s.",
+                    "Cloudflare challenge cleared after %.1fs at %s "
+                    "(title=%r, content=%d bytes).",
                     self._clock() - started,
                     url,
+                    title,
+                    len(html),
                 )
                 return True
 
@@ -858,6 +887,36 @@ class MyfoodlinkScraper:
             )
             if self._clock() <= now and self.challenge_timeout == 0:
                 return False
+
+    def _try_in_page_fetch(
+        self,
+        page: Any,
+        url: str,
+    ) -> Optional[Tuple[int, str, str]]:
+        """Fetch with the already-cleared page's Chrome session, if possible."""
+        if not hasattr(page, "evaluate"):
+            return None
+        current_url = getattr(page, "url", "") or ""
+        if not current_url.startswith(("http://", "https://")):
+            return None
+        if urlparse(current_url).netloc != urlparse(url).netloc:
+            return None
+        try:
+            result = page.evaluate(_IN_PAGE_FETCH_JS, url)
+        except PlaywrightError as exc:
+            logger.debug("In-page fetch failed for %s: %s", url, exc)
+            return None
+        if not isinstance(result, dict) or not result.get("ok"):
+            logger.debug("In-page fetch failed for %s: %s", url, result)
+            return None
+        try:
+            status = int(result["status"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        body = result.get("text")
+        if not isinstance(body, str):
+            return None
+        return status, body, str(result.get("url") or url)
 
     def _capture_challenge_diagnostics(self, page: Any, url: str) -> None:
         """Save best-effort screenshot/frame details when a challenge stalls."""
@@ -953,6 +1012,24 @@ class MyfoodlinkScraper:
                     continue
                 raise StoreChallengeError(store_slug, final_url)
 
+            if not is_xml:
+                # The challenge's own navigation has already rendered the page.
+                # Returning that DOM avoids another Cloudflare request.
+                try:
+                    cleared_body = page.content()
+                except PlaywrightError:
+                    continue
+                return 200, cleared_body, getattr(page, "url", "") or final_url, {}
+
+            raw_xml = self._try_in_page_fetch(page, url)
+            if raw_xml is not None:
+                xml_status, xml_body, xml_url = raw_xml
+                if (
+                    xml_status < 400
+                    and not _is_cloudflare_challenge_response(xml_status, {}, xml_body)
+                ):
+                    return xml_status, xml_body, xml_url, {}
+
             # Re-request with the now-cleared browser session. This also gets
             # the raw XML body instead of Chrome's XML-viewer HTML wrapper.
         # The final allowed wait may have just cleared the challenge; still
@@ -982,15 +1059,37 @@ class MyfoodlinkScraper:
         else:
             assert context is not None
             page = self._get_work_page(context)
-            status, body, final_url, headers = self._load_past_cloudflare(
-                page,
-                store_slug,
-                url,
-                is_xml,
-            )
+            in_page_result = self._try_in_page_fetch(page, url)
+            used_in_page_fetch = False
+            if in_page_result is not None:
+                status, body, final_url = in_page_result
+                if (
+                    status < 400
+                    and not _is_cloudflare_challenge_response(status, {}, body)
+                ):
+                    used_in_page_fetch = True
+                    if not self._in_page_fetch_notified:
+                        logger.info(
+                            "[%s] Browser-session fetch succeeded for %s; "
+                            "reusing that session for subsequent pages.",
+                            store_slug,
+                            final_url,
+                        )
+                        self._in_page_fetch_notified = True
+
+            if used_in_page_fetch:
+                headers = {}
+            else:
+                status, body, final_url, headers = self._load_past_cloudflare(
+                    page,
+                    store_slug,
+                    url,
+                    is_xml,
+                )
 
             if (
-                not is_xml
+                not used_in_page_fetch
+                and not is_xml
                 and wait_for_products
                 and status < 400
                 and page.locator(
