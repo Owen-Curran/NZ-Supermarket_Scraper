@@ -190,6 +190,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Upload Cloudflare challenge diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: challenge-diagnostics-${{ matrix.shard_index }}
+          path: out/challenge-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
+
   merge-index:
     needs: [plan, scrape]
     runs-on: ubuntu-latest

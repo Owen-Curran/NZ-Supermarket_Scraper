@@ -623,6 +623,7 @@ class MyfoodlinkScraper:
         self._context: Optional[BrowserContext] = None
         self._page: Optional[Any] = None
         self._temporary_profile_dir: Optional[Path] = None
+        self._challenge_diag_seq = 0
 
     def __enter__(self) -> "MyfoodlinkScraper":
         return self
@@ -838,6 +839,7 @@ class MyfoodlinkScraper:
                     title,
                     click_count,
                 )
+                self._capture_challenge_diagnostics(page, url)
                 return False
 
             if now >= next_click_at:
@@ -856,6 +858,43 @@ class MyfoodlinkScraper:
             )
             if self._clock() <= now and self.challenge_timeout == 0:
                 return False
+
+    def _capture_challenge_diagnostics(self, page: Any, url: str) -> None:
+        """Save best-effort screenshot/frame details when a challenge stalls."""
+        if not hasattr(page, "screenshot") or self._challenge_diag_seq >= 20:
+            return
+        self._challenge_diag_seq += 1
+        directory = BASE_DIR / "out" / "challenge-diagnostics"
+        directory.mkdir(parents=True, exist_ok=True)
+        parsed = urlparse(url)
+        label = f"{parsed.hostname or 'unknown'}-{parsed.path.strip('/') or 'root'}"
+        label = re.sub(r"[^A-Za-z0-9._-]+", "-", label)[:100]
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        stem = f"{stamp}-{self._challenge_diag_seq:02d}-{label}"
+
+        try:
+            page.screenshot(path=str(directory / f"{stem}.png"), timeout=5000)
+        except Exception as exc:
+            logger.warning("Could not save Cloudflare challenge screenshot: %s", exc)
+
+        details = [f"Requested URL: {url}", f"Title: {page.title()!r}", ""]
+        for index, frame in enumerate(page.frames):
+            details.append(f"=== Frame {index}: {frame.url} ===")
+            try:
+                text = frame.locator("body").inner_text(timeout=1000)
+                details.append(text[:4000])
+            except Exception as exc:
+                details.append(f"<could not read frame text: {exc}>")
+            details.append("")
+        try:
+            (directory / f"{stem}.txt").write_text(
+                "\n".join(details), encoding="utf-8"
+            )
+        except OSError as exc:
+            logger.warning("Could not save Cloudflare frame details: %s", exc)
+        logger.warning(
+            "Saved Cloudflare challenge diagnostics to %s", directory
+        )
 
     def _load_document(
         self,
