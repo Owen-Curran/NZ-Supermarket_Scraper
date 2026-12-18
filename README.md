@@ -1,0 +1,118 @@
+# FreshChoice Scraper
+
+Patchright/Chrome crawler that scrapes FreshChoice Myfoodlink category/aisle pages and uploads gzipped per-store JSON snapshots (`stores/{storeSlug}.json.gz`) and a manifest (`stores/index.json`) to Cloudflare R2.
+
+---
+
+## Automated Daily Cloud Runs (GitHub Actions)
+
+This repository includes [`.github/workflows/daily-scrape.yml`](.github/workflows/daily-scrape.yml), which runs automatically every day at **2:00 AM NZDT** (`0 13 * * *` UTC, which is **1:00 AM NZST** in winter) and supports parallel sharding without `stores/index.json` race conditions.
+
+### 1. Push this project to GitHub
+
+`.gitignore` already excludes `.env`, `.venv/`, and `out/` so your local credentials and preview files are not committed.
+
+```powershell
+git init
+git add .
+git commit -m "Set up FreshChoice scraper with daily GitHub Actions workflow"
+git branch -M main
+git remote add origin https://github.com/<your-username>/<your-repo>.git
+git push -u origin main
+```
+
+> **Public vs. Private repo minutes:**
+> - **Public repositories** get **unlimited free** GitHub Actions minutes on standard `ubuntu-latest` runners.
+> - **Private repositories** have **2,000 free minutes/month**. Scraping all 74 stores every day will likely exceed 2,000 minutes/month on a private repo, whereas scraping a few specific stores fits easily.
+
+### 2. Add Cloudflare R2 Secrets
+
+In your GitHub repository, open **Settings → Secrets and variables → Actions → Secrets** (`Repository secrets`) and add the same 4 values from your `.env` file:
+
+- `R2_ACCOUNT_ID`
+- `R2_ACCESS_KEY_ID`
+- `R2_SECRET_ACCESS_KEY`
+- `R2_BUCKET_NAME`
+
+### 3. Switch easily between specific stores and all stores
+
+Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_STORES`**:
+
+- **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs from `stores.json`, e.g. `nelsoncity,queenstown` (uses 1 runner automatically).
+- **All ~74 stores:** leave `SCRAPE_STORES` **blank/unset** or set it to `all` (automatically splits across 4 parallel shards and merges `stores/index.json` at the end).
+
+Optional repository variables you can set in the same place:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SCRAPE_STORES` | *(unset = all)* | Comma-separated store slugs, or `all` / `*` |
+| `SCRAPE_SHARDS` | *(auto: 1 for <6 stores, 4 for 6+)* | Override parallel shard count (`1`–`10`) |
+| `SYNC_STORES` | `true` | Set to `false` to skip refreshing `stores.json` from `baskt.nz` before scraping |
+| `MIN_REQUEST_DELAY_SECONDS` | `1.2` | Minimum polite delay between page fetches |
+| `MAX_REQUEST_DELAY_SECONDS` | `2.5` | Maximum polite delay between page fetches |
+| `INTER_STORE_DELAY_SECONDS` | `15.0` | Delay between stores on the same shard |
+| `REQUEST_TIMEOUT_SECONDS` | `30.0` | Page load timeout in seconds |
+| `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS` | `45` | Maximum wait for a Cloudflare challenge to clear |
+| `SCRAPER_PROXY_SERVER` | *(unset)* | Optional sticky proxy URL (use repository secrets `SCRAPER_PROXY_USERNAME` and `SCRAPER_PROXY_PASSWORD` for proxy auth) |
+
+### 4. Run a quick manual smoke test first
+
+FreshChoice runs behind Cloudflare, so run a fast 1-store dry run from GitHub first:
+
+1. Go to **Actions → Daily FreshChoice Scrape → Run workflow**.
+2. Set:
+   - `stores`: `nelsoncity`
+   - `dry_run`: `true`
+   - `max_aisles`: `2`
+3. Click **Run workflow**, wait ~1–2 minutes, and inspect the job logs and downloadable `dry-run-shard-0` artifact to verify items were parsed without `403`/`429` or challenge gates.
+
+Once that succeeds, you can trigger a live manual run (`dry_run: false`) or let the `0 13 * * *` daily cron run automatically.
+
+---
+
+## Cloudflare protection
+
+The scraper is configured to get through Cloudflare's managed challenge without a third-party CAPTCHA-solving service:
+
+- It uses [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python), a stealth-patched Playwright, with real Chrome by default.
+- Chrome runs **headed by default** (`SCRAPER_HEADLESS=false`). Plain headless Chromium was tested against FreshChoice and stayed on Cloudflare's "Just a moment..." page; a headed window passed with HTTP 200.
+- The browser profile and cookies now live for the whole run instead of being cleared before every request. The scraper also visits each storefront once to establish a normal session before requesting its sitemap.
+- A `403` with `cf-mitigated: challenge` is no longer treated as an immediate store backoff. The scraper waits up to `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS`, lets Cloudflare's JavaScript run, clicks a Turnstile checkbox if one appears, and then re-requests the page. The raw XML body is requested again after clearing so Chrome's XML-viewer wrapper is never parsed as a sitemap.
+- Images, fonts, and other page resources are no longer blocked, giving Chrome a more natural request fingerprint.
+- GitHub Actions runs the headed browser under `xvfb-run`, so no physical display is required there.
+
+Cloudflare also scores IP reputation. If a datacenter runner or server keeps getting challenged, set a sticky residential/ISP proxy through the `SCRAPER_PROXY_*` variables in [`.env.example`](.env.example) (or the repository variable/secrets listed above).
+
+Useful local overrides:
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `SCRAPER_HEADLESS` | `false` | `true` runs without a visible window, but is more likely to be challenged |
+| `SCRAPER_BROWSER_CHANNEL` | `chrome` | Installed Google Chrome channel; falls back to bundled Chromium if unavailable |
+| `SCRAPER_USER_DATA_DIR` | temporary | Persist the Chrome profile (including clearance cookies) between local runs |
+| `SCRAPER_TEMP_DIR` | `.tmp` | Project-local directory for Patchright's browser temporary files |
+| `SCRAPER_PROXY_SERVER` | *(unset)* | Sticky proxy URL, e.g. `http://proxy.example.com:8080` |
+| `SCRAPER_PROXY_USERNAME` / `SCRAPER_PROXY_PASSWORD` | *(unset)* | Proxy authentication |
+
+On a display-less Linux host, run the headed browser under Xvfb:
+
+```bash
+xvfb-run -a .venv/bin/python -m src.main --dry-run --store nelsoncity
+```
+
+If Google Chrome is not installed, install Patchright's bundled fallback browser with `patchright install chromium`.
+
+---
+
+## Local CLI Reference
+
+```powershell
+# Dry run for a single store (writes to out/)
+.\.venv\Scripts\python.exe -m src.main --dry-run --store nelsoncity
+
+# Scrape specific stores and upload to R2
+.\.venv\Scripts\python.exe -m src.main --store nelsoncity,queenstown
+
+# Refresh stores.json from baskt.nz
+.\.venv\Scripts\python.exe -m src.main --sync-stores
+```

@@ -1,0 +1,227 @@
+name: Daily FreshChoice Scrape
+
+on:
+  schedule:
+    # 13:00 UTC = 2:00 AM NZDT (summer) / 1:00 AM NZST (winter)
+    - cron: '0 13 * * *'
+  workflow_dispatch:
+    inputs:
+      stores:
+        description: "Comma-separated store slugs, 'all' for all stores, or blank to use SCRAPE_STORES variable"
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: 'Write previews to artifact without uploading to Cloudflare R2'
+        required: false
+        default: false
+        type: boolean
+      max_aisles:
+        description: 'Optional max aisles per store (e.g. 2 for a quick test)'
+        required: false
+        default: ''
+        type: string
+      shards:
+        description: 'Optional parallel shard count (1-10; blank = auto)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freshchoice-scrape-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true && 'dry-run' || 'live' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      shards_json: ${{ steps.matrix.outputs.shards_json }}
+      shard_count: ${{ steps.matrix.outputs.shard_count }}
+      stores_arg: ${{ steps.matrix.outputs.stores_arg }}
+      store_count: ${{ steps.matrix.outputs.store_count }}
+      max_aisles: ${{ steps.matrix.outputs.max_aisles }}
+      dry_run: ${{ steps.matrix.outputs.dry_run }}
+      mode: ${{ steps.matrix.outputs.mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Refresh stores.json from baskt.nz
+        if: ${{ vars.SYNC_STORES != 'false' }}
+        run: python -m src.main --sync-stores || echo "::warning::Failed to refresh stores.json from baskt.nz; using checked-in stores.json"
+
+      - name: Build scrape matrix plan
+        id: matrix
+        env:
+          INPUT_STORES: ${{ inputs.stores }}
+          VAR_STORES: ${{ vars.SCRAPE_STORES }}
+          INPUT_SHARDS: ${{ inputs.shards }}
+          VAR_SHARDS: ${{ vars.SCRAPE_SHARDS }}
+          INPUT_MAX_AISLES: ${{ inputs.max_aisles }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: python -m src.ci_plan
+
+      - name: Verify Cloudflare R2 secrets are configured
+        if: ${{ steps.matrix.outputs.dry_run != 'true' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          missing=()
+          for name in R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET_NAME; do
+            if [ -z "${!name:-}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions secret(s): ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Upload resolved stores.json
+        uses: actions/upload-artifact@v4
+        with:
+          name: resolved-stores
+          path: stores.json
+          retention-days: 1
+
+  scrape:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_index: ${{ fromJson(needs.plan.outputs.shards_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download resolved stores.json
+        uses: actions/download-artifact@v4
+        with:
+          name: resolved-stores
+          path: .
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install Python dependencies and Patchright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          patchright install --with-deps chromium
+
+      - name: Run FreshChoice scraper shard
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          MIN_REQUEST_DELAY_SECONDS: ${{ vars.MIN_REQUEST_DELAY_SECONDS }}
+          MAX_REQUEST_DELAY_SECONDS: ${{ vars.MAX_REQUEST_DELAY_SECONDS }}
+          INTER_STORE_DELAY_SECONDS: ${{ vars.INTER_STORE_DELAY_SECONDS }}
+          REQUEST_TIMEOUT_SECONDS: ${{ vars.REQUEST_TIMEOUT_SECONDS }}
+          CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS: ${{ vars.CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS }}
+          # Cloudflare's managed challenge blocks stock headless Chromium.
+          # xvfb-run provides a real display for headed Chrome on the runner.
+          SCRAPER_HEADLESS: 'false'
+          SCRAPER_PROXY_SERVER: ${{ vars.SCRAPER_PROXY_SERVER }}
+          SCRAPER_PROXY_USERNAME: ${{ secrets.SCRAPER_PROXY_USERNAME }}
+          SCRAPER_PROXY_PASSWORD: ${{ secrets.SCRAPER_PROXY_PASSWORD }}
+          STORES_ARG: ${{ needs.plan.outputs.stores_arg }}
+          SHARD_INDEX: ${{ matrix.shard_index }}
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+          MAX_AISLES: ${{ needs.plan.outputs.max_aisles }}
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+        run: |
+          args=(
+            -m src.main
+            --shard-index "$SHARD_INDEX"
+            --shard-count "$SHARD_COUNT"
+            --index-out "out/shard-index-${SHARD_INDEX}.json"
+          )
+          if [ -n "$STORES_ARG" ]; then
+            args+=(--store "$STORES_ARG")
+          fi
+          if [ -n "$MAX_AISLES" ]; then
+            args+=(--max-aisles "$MAX_AISLES")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          else
+            args+=(--skip-index)
+          fi
+          xvfb-run -a --server-args="-screen 0 1600x1000x24" python "${args[@]}"
+
+      - name: Upload shard index updates
+        if: ${{ always() && needs.plan.outputs.dry_run != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-index-${{ matrix.shard_index }}
+          path: out/shard-index-${{ matrix.shard_index }}.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Upload dry-run outputs
+        if: ${{ always() && needs.plan.outputs.dry_run == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run-shard-${{ matrix.shard_index }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  merge-index:
+    needs: [plan, scrape]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.dry_run != 'true' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare shard index directory
+        run: mkdir -p shard-indexes
+
+      - name: Download shard index artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-index-*
+          path: shard-indexes
+          merge-multiple: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+      - name: Merge shard indexes and upload stores/index.json to R2
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: python -m src.main --merge-index-dir shard-indexes

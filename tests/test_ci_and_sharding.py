@@ -1,0 +1,382 @@
+"""Unit tests for sharding, index merging, and GitHub Actions matrix planning."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from src.ci_plan import MAX_SHARDS, build_scrape_plan, main as ci_plan_main
+from src.config import STORES_FILE, load_stores
+from src.main import (
+    load_index_updates_from_dir,
+    main as cli_main,
+    resolve_target_stores,
+    select_shard_stores,
+)
+from src.scraper import StoreScrapeResult
+
+
+class ResolveTargetStoresTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sample_stores = {
+            "avondale": "FreshChoice Avondale",
+            "nelsoncity": "FreshChoice Nelson City",
+            "queenstown": "FreshChoice Queenstown",
+        }
+
+    def test_none_returns_all_stores(self) -> None:
+        self.assertEqual(resolve_target_stores(self.sample_stores, None), self.sample_stores)
+
+    def test_single_and_comma_separated_mixed_case(self) -> None:
+        selected = resolve_target_stores(
+            self.sample_stores, [" NelsonCity, queenstown ", "nelsoncity"]
+        )
+        self.assertEqual(
+            selected,
+            {
+                "nelsoncity": "FreshChoice Nelson City",
+                "queenstown": "FreshChoice Queenstown",
+            },
+        )
+
+    def test_all_and_wildcard_keywords_return_all(self) -> None:
+        self.assertEqual(resolve_target_stores(self.sample_stores, ["ALL"]), self.sample_stores)
+        self.assertEqual(resolve_target_stores(self.sample_stores, ["*"]), self.sample_stores)
+        self.assertEqual(
+            resolve_target_stores(self.sample_stores, ["nelsoncity,all"]),
+            self.sample_stores,
+        )
+
+    def test_unknown_slug_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_target_stores(self.sample_stores, ["nonexistent"])
+
+
+class SelectShardStoresTests(unittest.TestCase):
+    def test_real_stores_file_partitions_cleanly_across_four_shards(self) -> None:
+        all_stores = load_stores(STORES_FILE)
+        self.assertEqual(len(all_stores), 74)
+
+        shards = [select_shard_stores(all_stores, i, 4) for i in range(4)]
+        for shard in shards:
+            self.assertGreater(len(shard), 0)
+
+        combined: dict[str, str] = {}
+        for shard in shards:
+            for slug, name in shard.items():
+                self.assertNotIn(slug, combined)
+                combined[slug] = name
+
+        self.assertEqual(combined, all_stores)
+
+    def test_shard_count_greater_than_store_count_yields_empty_extra_shards(self) -> None:
+        stores = {"a": "Store A", "b": "Store B"}
+        self.assertEqual(select_shard_stores(stores, 0, 4), {"a": "Store A"})
+        self.assertEqual(select_shard_stores(stores, 1, 4), {"b": "Store B"})
+        self.assertEqual(select_shard_stores(stores, 2, 4), {})
+        self.assertEqual(select_shard_stores(stores, 3, 4), {})
+
+    def test_invalid_shard_parameters_raise_value_error(self) -> None:
+        stores = {"a": "Store A"}
+        with self.assertRaises(ValueError):
+            select_shard_stores(stores, 0, 0)
+        with self.assertRaises(ValueError):
+            select_shard_stores(stores, -1, 2)
+        with self.assertRaises(ValueError):
+            select_shard_stores(stores, 2, 2)
+
+
+class LoadIndexUpdatesFromDirTests(unittest.TestCase):
+    def test_missing_directory_returns_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(load_index_updates_from_dir(Path(tmp) / "missing"), {})
+
+    def test_nested_dirs_merge_and_pick_newer_updated_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "shard-0").mkdir()
+            (root / "shard-1").mkdir()
+
+            (root / "shard-0" / "shard-index-0.json").write_text(
+                json.dumps(
+                    {
+                        "avondale": {
+                            "storeSlug": "avondale",
+                            "branchName": "FreshChoice Avondale",
+                            "updatedAt": "2026-12-05T00:00:00Z",
+                            "itemCount": 10,
+                        },
+                        "nelsoncity": {
+                            "storeSlug": "nelsoncity",
+                            "branchName": "FreshChoice Nelson City",
+                            "updatedAt": "2026-12-05T00:00:00Z",
+                            "itemCount": 20,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "shard-1" / "shard-index-1.json").write_text(
+                json.dumps(
+                    {
+                        "stores": {
+                            "nelsoncity": {
+                                "storeSlug": "nelsoncity",
+                                "branchName": "FreshChoice Nelson City",
+                                "updatedAt": "2026-12-05T01:00:00Z",
+                                "itemCount": 25,
+                            },
+                            "queenstown": {
+                                "storeSlug": "queenstown",
+                                "branchName": "FreshChoice Queenstown",
+                                "updatedAt": "2026-12-05T00:30:00Z",
+                                "itemCount": 15,
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Invalid JSON file should be skipped gracefully.
+            (root / "bad.json").write_text("{not valid json", encoding="utf-8")
+
+            merged = load_index_updates_from_dir(root)
+            self.assertEqual(list(merged.keys()), ["avondale", "nelsoncity", "queenstown"])
+            self.assertEqual(merged["nelsoncity"]["itemCount"], 25)
+            self.assertEqual(merged["nelsoncity"]["updatedAt"], "2026-12-05T01:00:00Z")
+
+
+class CiPlanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.all_stores = load_stores(STORES_FILE)
+
+    def test_blank_scrape_stores_selects_all_with_auto_four_shards(self) -> None:
+        plan = build_scrape_plan(self.all_stores)
+        self.assertEqual(plan["mode"], "all")
+        self.assertEqual(plan["stores_arg"], "")
+        self.assertEqual(plan["store_count"], 74)
+        self.assertEqual(plan["shard_count"], 4)
+        self.assertEqual(plan["shards"], [0, 1, 2, 3])
+        self.assertFalse(plan["dry_run"])
+
+    def test_specific_stores_uses_single_shard_by_default(self) -> None:
+        plan = build_scrape_plan(self.all_stores, var_stores="nelsoncity,queenstown")
+        self.assertEqual(plan["mode"], "specific")
+        self.assertEqual(plan["stores_arg"], "nelsoncity,queenstown")
+        self.assertEqual(plan["store_count"], 2)
+        self.assertEqual(plan["shard_count"], 1)
+        self.assertEqual(plan["shards"], [0])
+
+    def test_input_stores_all_overrides_var_stores(self) -> None:
+        plan = build_scrape_plan(
+            self.all_stores,
+            input_stores="all",
+            var_stores="nelsoncity",
+        )
+        self.assertEqual(plan["mode"], "all")
+        self.assertEqual(plan["stores_arg"], "")
+        self.assertEqual(plan["store_count"], 74)
+        self.assertEqual(plan["shard_count"], 4)
+
+    def test_explicit_shards_clamped_and_validated(self) -> None:
+        plan_eight = build_scrape_plan(self.all_stores, input_shards="8")
+        self.assertEqual(plan_eight["shard_count"], 8)
+        self.assertEqual(plan_eight["shards"], list(range(8)))
+
+        plan_clamped_max = build_scrape_plan(self.all_stores, input_shards="99")
+        self.assertEqual(plan_clamped_max["shard_count"], MAX_SHARDS)
+
+        plan_clamped_stores = build_scrape_plan(
+            self.all_stores, var_stores="nelsoncity,queenstown", input_shards="8"
+        )
+        self.assertEqual(plan_clamped_stores["shard_count"], 2)
+
+        with self.assertRaises(ValueError):
+            build_scrape_plan(self.all_stores, input_shards="0")
+        with self.assertRaises(ValueError):
+            build_scrape_plan(self.all_stores, input_shards="abc")
+        with self.assertRaises(ValueError):
+            build_scrape_plan(self.all_stores, input_max_aisles="0")
+        with self.assertRaises(ValueError):
+            build_scrape_plan(self.all_stores, input_max_aisles="xyz")
+        with self.assertRaises(ValueError):
+            build_scrape_plan(self.all_stores, var_stores="invalid-slug")
+
+    def test_main_writes_github_output_and_step_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            gh_output = tmp_path / "github_output.txt"
+            gh_summary = tmp_path / "github_summary.md"
+
+            env_updates = {
+                "VAR_STORES": "nelsoncity,queenstown",
+                "INPUT_STORES": "",
+                "INPUT_SHARDS": "",
+                "VAR_SHARDS": "",
+                "INPUT_MAX_AISLES": "2",
+                "INPUT_DRY_RUN": "true",
+                "GITHUB_OUTPUT": str(gh_output),
+                "GITHUB_STEP_SUMMARY": str(gh_summary),
+            }
+            buf = io.StringIO()
+            with patch.dict(os.environ, env_updates, clear=False), redirect_stdout(buf):
+                rc = ci_plan_main(["--stores-file", str(STORES_FILE)])
+
+            self.assertEqual(rc, 0)
+            output_text = gh_output.read_text(encoding="utf-8")
+            self.assertIn("shards_json=[0]", output_text)
+            self.assertIn("shard_count=1", output_text)
+            self.assertIn("stores_arg=nelsoncity,queenstown", output_text)
+            self.assertIn("store_count=2", output_text)
+            self.assertIn("max_aisles=2", output_text)
+            self.assertIn("dry_run=true", output_text)
+            self.assertIn("mode=specific", output_text)
+
+            summary_text = gh_summary.read_text(encoding="utf-8")
+            self.assertIn("FreshChoice Daily Scrape Plan", summary_text)
+            self.assertIn("nelsoncity,queenstown", summary_text)
+
+
+class CliShardingAndMergeTests(unittest.TestCase):
+    def test_skip_index_and_index_out_uploads_snapshots_without_index_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stores_path = tmp_path / "stores.json"
+            stores_path.write_text(
+                json.dumps(
+                    {
+                        "avondale": "FreshChoice Avondale",
+                        "nelsoncity": "FreshChoice Nelson City",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            index_out = tmp_path / "out" / "shard-index-1.json"
+
+            mock_scraper = MagicMock()
+            mock_scraper.__enter__.return_value = mock_scraper
+            mock_scraper.__exit__.return_value = None
+            mock_scraper.scrape_store.return_value = StoreScrapeResult(
+                store_slug="nelsoncity",
+                aisles_discovered=1,
+                aisles_crawled=1,
+                items=[{"id": "nelsoncity_1", "title": "Milk", "price": 4.5}],
+            )
+
+            mock_r2 = MagicMock()
+            mock_r2.upload_store_snapshot.return_value = (
+                "stores/nelsoncity.json.gz",
+                123,
+                "2026-12-05T00:00:00Z",
+            )
+
+            with (
+                patch("src.main.MyfoodlinkScraper", return_value=mock_scraper),
+                patch("src.main.R2Sync", return_value=mock_r2),
+            ):
+                rc = cli_main(
+                    [
+                        "--stores-file",
+                        str(stores_path),
+                        "--shard-index",
+                        "1",
+                        "--shard-count",
+                        "2",
+                        "--skip-index",
+                        "--index-out",
+                        str(index_out),
+                    ],
+                    sleep_fn=lambda _s: None,
+                )
+
+            self.assertEqual(rc, 0)
+            mock_scraper.scrape_store.assert_called_once_with("nelsoncity", max_aisles=None)
+            mock_r2.upload_store_snapshot.assert_called_once()
+            mock_r2.upload_index_manifest.assert_not_called()
+
+            written = json.loads(index_out.read_text(encoding="utf-8"))
+            self.assertIn("nelsoncity", written)
+            self.assertEqual(written["nelsoncity"]["itemCount"], 1)
+
+    def test_merge_index_dir_uploads_combined_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            merge_dir = tmp_path / "shard-indexes"
+            merge_dir.mkdir()
+            (merge_dir / "shard-0.json").write_text(
+                json.dumps(
+                    {
+                        "avondale": {
+                            "storeSlug": "avondale",
+                            "branchName": "FreshChoice Avondale",
+                            "updatedAt": "2026-12-05T00:00:00Z",
+                            "itemCount": 50,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (merge_dir / "shard-1.json").write_text(
+                json.dumps(
+                    {
+                        "nelsoncity": {
+                            "storeSlug": "nelsoncity",
+                            "branchName": "FreshChoice Nelson City",
+                            "updatedAt": "2026-12-05T00:05:00Z",
+                            "itemCount": 75,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            mock_r2 = MagicMock()
+            with patch("src.main.R2Sync", return_value=mock_r2):
+                rc = cli_main(["--merge-index-dir", str(merge_dir)])
+
+            self.assertEqual(rc, 0)
+            mock_r2.upload_index_manifest.assert_called_once()
+            merged_arg = mock_r2.upload_index_manifest.call_args[0][0]
+            self.assertEqual(set(merged_arg.keys()), {"avondale", "nelsoncity"})
+
+    def test_empty_shard_exits_zero_without_scraper_or_r2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stores_path = tmp_path / "stores.json"
+            stores_path.write_text(
+                json.dumps({"nelsoncity": "FreshChoice Nelson City"}),
+                encoding="utf-8",
+            )
+            index_out = tmp_path / "shard-index-1.json"
+
+            with (
+                patch("src.main.MyfoodlinkScraper") as scraper_cls,
+                patch("src.main.R2Sync") as r2_cls,
+            ):
+                rc = cli_main(
+                    [
+                        "--stores-file",
+                        str(stores_path),
+                        "--shard-index",
+                        "1",
+                        "--shard-count",
+                        "2",
+                        "--index-out",
+                        str(index_out),
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            scraper_cls.assert_not_called()
+            r2_cls.assert_not_called()
+            self.assertEqual(json.loads(index_out.read_text(encoding="utf-8")), {})
+
+
+if __name__ == "__main__":
+    unittest.main()
