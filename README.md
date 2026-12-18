@@ -34,6 +34,13 @@ In your GitHub repository, open **Settings → Secrets and variables → Actions
 - `R2_SECRET_ACCESS_KEY`
 - `R2_BUCKET_NAME`
 
+FreshChoice hides alcohol and tobacco categories behind an R18 date-of-birth gate until you sign in. To scrape those categories too, add a customer account **with its date of birth saved** and these two optional repository secrets:
+
+- `SCRAPER_ACCOUNT_EMAIL`
+- `SCRAPER_ACCOUNT_PASSWORD`
+
+The scraper signs that account in once per store subdomain. If either secret is missing, or sign-in fails, the run still completes and simply skips the gated categories. The account credentials are only sent to FreshChoice's sign-in form.
+
 ### 3. Switch easily between specific stores and all stores
 
 Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_STORES`**:
@@ -99,6 +106,7 @@ Useful local overrides:
 | `SCRAPER_TEMP_DIR` | `.tmp` | Project-local directory for Patchright's browser temporary files |
 | `SCRAPER_PROXY_SERVER` | *(unset)* | Sticky proxy URL, e.g. `http://proxy.example.com:8080` |
 | `SCRAPER_PROXY_USERNAME` / `SCRAPER_PROXY_PASSWORD` | *(unset)* | Proxy authentication |
+| `SCRAPER_ACCOUNT_EMAIL` / `SCRAPER_ACCOUNT_PASSWORD` | *(unset)* | FreshChoice account used to unlock age-restricted categories (date of birth must be saved on the account) |
 
 On a display-less Linux host, run the headed browser under Xvfb:
 

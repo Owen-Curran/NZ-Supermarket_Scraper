@@ -33,6 +33,8 @@ from src.config import (
     MAX_REQUEST_DELAY_SECONDS,
     MIN_REQUEST_DELAY_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
+    SCRAPER_ACCOUNT_EMAIL,
+    SCRAPER_ACCOUNT_PASSWORD,
     SCRAPER_BROWSER_CHANNEL,
     SCRAPER_HEADLESS,
     SCRAPER_PROXY_PASSWORD,
@@ -623,6 +625,8 @@ class MyfoodlinkScraper:
         proxy_server: str = SCRAPER_PROXY_SERVER,
         proxy_username: str = SCRAPER_PROXY_USERNAME,
         proxy_password: str = SCRAPER_PROXY_PASSWORD,
+        account_email: str = SCRAPER_ACCOUNT_EMAIL,
+        account_password: str = SCRAPER_ACCOUNT_PASSWORD,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         fetch_fn: Optional[Callable[[str, str, bool], Tuple[int, str, str]]] = None,
@@ -638,6 +642,8 @@ class MyfoodlinkScraper:
         self.proxy_server = proxy_server
         self.proxy_username = proxy_username
         self.proxy_password = proxy_password
+        self.account_email = account_email.strip()
+        self.account_password = account_password
         self._sleep = sleep_fn
         self._clock = clock_fn
         self._fetch_fn = fetch_fn
@@ -650,6 +656,7 @@ class MyfoodlinkScraper:
         self._temporary_profile_dir: Optional[Path] = None
         self._challenge_diag_seq = 0
         self._in_page_fetch_notified = False
+        self._signed_in_stores: set[str] = set()
 
     def __enter__(self) -> "MyfoodlinkScraper":
         return self
@@ -773,6 +780,85 @@ class MyfoodlinkScraper:
         pages = getattr(context, "pages", [])
         self._page = pages[0] if pages else context.new_page()
         return self._page
+
+    def _sign_in_for_store(
+        self,
+        context: BrowserContext,
+        store_slug: str,
+        base_url: str,
+    ) -> bool:
+        """Sign in once per store so age-restricted categories show products.
+
+        FreshChoice stores the date of birth on the customer account and scopes
+        the login session to each store subdomain. If account credentials are
+        not configured, or sign-in fails, normal scraping continues and the
+        existing R18 gate check still skips those categories.
+        """
+        if not self.account_email or not self.account_password:
+            return False
+        if store_slug in self._signed_in_stores:
+            return True
+
+        page = self._get_work_page(context)
+        try:
+            self._load_past_cloudflare(
+                page,
+                store_slug,
+                f"{base_url}/signin",
+                is_xml=False,
+            )
+        except (PlaywrightError, RuntimeError) as exc:
+            logger.warning(
+                "[%s] Could not load the account sign-in page: %s",
+                store_slug,
+                exc,
+            )
+            return False
+
+        try:
+            email_field = page.locator("#email")
+            if email_field.count() == 0:
+                # A remembered session can skip the sign-in form. The R18 pages
+                # will still pass through the normal gate check if this is not
+                # actually a signed-in session.
+                self._signed_in_stores.add(store_slug)
+                logger.info("[%s] Account session is already signed in.", store_slug)
+                return True
+
+            email_field.fill(self.account_email)
+            page.locator(
+                "#email-check-form button[type=submit], "
+                "#email-check-form input[type=submit]"
+            ).first.click()
+            page.wait_for_selector(
+                "input[type=password]", timeout=int(self.timeout * 1000)
+            )
+            page.locator("input[type=password]").first.fill(self.account_password)
+            page.locator("#signin_button_password").click()
+            page.wait_for_url(
+                lambda current: not urlparse(current).path.startswith("/signin"),
+                timeout=int(self.timeout * 1000),
+            )
+        except PlaywrightTimeoutError as exc:
+            logger.warning(
+                "[%s] Account sign-in timed out; R18 categories may remain gated: %s",
+                store_slug,
+                exc,
+            )
+            return False
+        except PlaywrightError as exc:
+            logger.warning(
+                "[%s] Account sign-in failed; R18 categories may remain gated: %s",
+                store_slug,
+                exc,
+            )
+            return False
+
+        self._signed_in_stores.add(store_slug)
+        logger.info(
+            "[%s] Signed in to access age-restricted categories.", store_slug
+        )
+        return True
 
     def _polite_delay(self) -> None:
         """Sleep a randomized polite interval between consecutive requests."""
@@ -1190,6 +1276,9 @@ class MyfoodlinkScraper:
                         store_slug,
                         exc,
                     )
+
+                if self.account_email and self.account_password:
+                    self._sign_in_for_store(context, store_slug, base_url)
 
             aisle_urls = self._discover_aisle_urls(store_slug, context)
             result.aisles_discovered = len(aisle_urls)

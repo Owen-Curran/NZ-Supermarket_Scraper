@@ -197,6 +197,8 @@ jobs:
           SCRAPER_PROXY_SERVER: ${{ (github.event_name != 'workflow_dispatch' || inputs.use_warp) && 'socks5://127.0.0.1:40000' || vars.SCRAPER_PROXY_SERVER }}
           SCRAPER_PROXY_USERNAME: ${{ secrets.SCRAPER_PROXY_USERNAME }}
           SCRAPER_PROXY_PASSWORD: ${{ secrets.SCRAPER_PROXY_PASSWORD }}
+          SCRAPER_ACCOUNT_EMAIL: ${{ secrets.SCRAPER_ACCOUNT_EMAIL }}
+          SCRAPER_ACCOUNT_PASSWORD: ${{ secrets.SCRAPER_ACCOUNT_PASSWORD }}
           STORES_ARG: ${{ needs.plan.outputs.stores_arg }}
           SHARD_INDEX: ${{ matrix.shard_index }}
           SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}

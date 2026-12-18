@@ -81,6 +81,11 @@ CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS = _env_float(
     "CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS", 90.0
 )
 
+# Optional FreshChoice account. Signing in lets the site show age-restricted
+# categories (alcohol and tobacco) once a date of birth is saved to the account.
+SCRAPER_ACCOUNT_EMAIL = _env_value("SCRAPER_ACCOUNT_EMAIL", "")
+SCRAPER_ACCOUNT_PASSWORD = _env_value("SCRAPER_ACCOUNT_PASSWORD", "")
+
 # Optional sticky proxy. Residential/ISP IPs greatly reduce challenge frequency
 # when the scraper is deployed on a datacenter runner.
 SCRAPER_PROXY_SERVER = _env_value("SCRAPER_PROXY_SERVER", "")
