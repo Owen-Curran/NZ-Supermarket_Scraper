@@ -203,6 +203,9 @@ jobs:
           MAX_AISLES: ${{ needs.plan.outputs.max_aisles }}
           DRY_RUN: ${{ needs.plan.outputs.dry_run }}
         run: |
+          if [ "$SCRAPER_PROXY_SERVER" = "socks5://127.0.0.1:40000" ]; then
+            unset SCRAPER_PROXY_USERNAME SCRAPER_PROXY_PASSWORD
+          fi
           args=(
             -m src.main
             --shard-index "$SHARD_INDEX"
