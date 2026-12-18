@@ -12,9 +12,9 @@ from typing import Any, Dict, Optional, Sequence
 from src.config import STORES_FILE, load_stores
 from src.main import resolve_target_stores
 
-DEFAULT_AUTO_SHARDS = 4
+DEFAULT_AUTO_SHARDS = 20
 AUTO_SHARD_MIN_STORES = 6
-MAX_SHARDS = 10
+MAX_SHARDS = 20
 
 
 def parse_bool(raw: str) -> bool:

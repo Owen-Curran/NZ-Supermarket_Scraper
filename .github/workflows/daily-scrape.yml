@@ -22,7 +22,7 @@ on:
         default: ''
         type: string
       shards:
-        description: 'Optional parallel shard count (1-10; blank = auto)'
+        description: 'Optional parallel shard count (1-20; blank = auto)'
         required: false
         default: ''
         type: string

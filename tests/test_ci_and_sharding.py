@@ -156,13 +156,13 @@ class CiPlanTests(unittest.TestCase):
     def setUp(self) -> None:
         self.all_stores = load_stores(STORES_FILE)
 
-    def test_blank_scrape_stores_selects_all_with_auto_four_shards(self) -> None:
+    def test_blank_scrape_stores_selects_all_with_auto_twenty_shards(self) -> None:
         plan = build_scrape_plan(self.all_stores)
         self.assertEqual(plan["mode"], "all")
         self.assertEqual(plan["stores_arg"], "")
         self.assertEqual(plan["store_count"], 74)
-        self.assertEqual(plan["shard_count"], 4)
-        self.assertEqual(plan["shards"], [0, 1, 2, 3])
+        self.assertEqual(plan["shard_count"], 20)
+        self.assertEqual(plan["shards"], list(range(20)))
         self.assertFalse(plan["dry_run"])
 
     def test_specific_stores_uses_single_shard_by_default(self) -> None:
@@ -182,13 +182,14 @@ class CiPlanTests(unittest.TestCase):
         self.assertEqual(plan["mode"], "all")
         self.assertEqual(plan["stores_arg"], "")
         self.assertEqual(plan["store_count"], 74)
-        self.assertEqual(plan["shard_count"], 4)
+        self.assertEqual(plan["shard_count"], 20)
 
     def test_explicit_shards_clamped_and_validated(self) -> None:
         plan_eight = build_scrape_plan(self.all_stores, input_shards="8")
         self.assertEqual(plan_eight["shard_count"], 8)
         self.assertEqual(plan_eight["shards"], list(range(8)))
 
+        self.assertEqual(MAX_SHARDS, 20)
         plan_clamped_max = build_scrape_plan(self.all_stores, input_shards="99")
         self.assertEqual(plan_clamped_max["shard_count"], MAX_SHARDS)
 
@@ -376,6 +377,61 @@ class CliShardingAndMergeTests(unittest.TestCase):
             scraper_cls.assert_not_called()
             r2_cls.assert_not_called()
             self.assertEqual(json.loads(index_out.read_text(encoding="utf-8")), {})
+
+    def test_index_out_flushes_incrementally_after_each_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            stores_path = tmp_path / "stores.json"
+            stores_path.write_text(
+                json.dumps(
+                    {
+                        "avondale": "FreshChoice Avondale",
+                        "nelsoncity": "FreshChoice Nelson City",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            index_out = tmp_path / "out" / "shard-index-0.json"
+
+            mock_scraper = MagicMock()
+            mock_scraper.__enter__.return_value = mock_scraper
+            mock_scraper.__exit__.return_value = None
+            mock_scraper.scrape_store.side_effect = [
+                StoreScrapeResult(
+                    store_slug="avondale",
+                    aisles_discovered=1,
+                    aisles_crawled=1,
+                    items=[{"id": "avondale_1", "title": "Bread", "price": 3.5}],
+                ),
+                KeyboardInterrupt("simulated timeout on second store"),
+            ]
+
+            mock_r2 = MagicMock()
+            mock_r2.upload_store_snapshot.return_value = (
+                "stores/avondale.json.gz",
+                111,
+                "2026-12-19T00:00:00Z",
+            )
+
+            with (
+                patch("src.main.MyfoodlinkScraper", return_value=mock_scraper),
+                patch("src.main.R2Sync", return_value=mock_r2),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                cli_main(
+                    [
+                        "--stores-file",
+                        str(stores_path),
+                        "--skip-index",
+                        "--index-out",
+                        str(index_out),
+                    ],
+                    sleep_fn=lambda _s: None,
+                )
+
+            written = json.loads(index_out.read_text(encoding="utf-8"))
+            self.assertEqual(list(written.keys()), ["avondale"])
+            self.assertEqual(written["avondale"]["itemCount"], 1)
 
 
 if __name__ == "__main__":

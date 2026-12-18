@@ -39,14 +39,14 @@ In your GitHub repository, open **Settings → Secrets and variables → Actions
 Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_STORES`**:
 
 - **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs from `stores.json`, e.g. `nelsoncity,queenstown` (uses 1 runner automatically).
-- **All ~74 stores:** leave `SCRAPE_STORES` **blank/unset** or set it to `all` (automatically splits across 4 parallel shards and merges `stores/index.json` at the end).
+- **All ~74 stores:** leave `SCRAPE_STORES` **blank/unset** or set it to `all` (automatically splits across 20 parallel shards and merges `stores/index.json` at the end).
 
 Optional repository variables you can set in the same place:
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `SCRAPE_STORES` | *(unset = all)* | Comma-separated store slugs, or `all` / `*` |
-| `SCRAPE_SHARDS` | *(auto: 1 for <6 stores, 4 for 6+)* | Override parallel shard count (`1`–`10`) |
+| `SCRAPE_SHARDS` | *(auto: 1 for <6 stores, up to 20 for 6+)* | Override parallel shard count (`1`–`20`) |
 | `SYNC_STORES` | `true` | Set to `false` to skip refreshing `stores.json` from `baskt.nz` before scraping |
 | `MIN_REQUEST_DELAY_SECONDS` | `1.2` | Minimum polite delay between page fetches |
 | `MAX_REQUEST_DELAY_SECONDS` | `2.5` | Maximum polite delay between page fetches |

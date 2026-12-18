@@ -182,9 +182,11 @@ def _write_index_updates_file(
     index_out: Path,
     index_updates: Dict[str, Dict[str, Any]],
 ) -> None:
-    """Write a shard's index updates mapping to disk."""
+    """Atomically write a shard's index updates mapping to disk."""
     index_out.parent.mkdir(parents=True, exist_ok=True)
-    index_out.write_text(json.dumps(index_updates, indent=2) + "\n", encoding="utf-8")
+    tmp_path = index_out.with_name(f".{index_out.name}.tmp")
+    tmp_path.write_text(json.dumps(index_updates, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(index_out)
 
 
 def main(
@@ -308,6 +310,8 @@ def main(
                     "updatedAt": run_ts,
                     "itemCount": len(result.items),
                 }
+                if args.index_out is not None:
+                    _write_index_updates_file(args.index_out, index_updates)
                 dry_summary = {
                     "storeSlug": store_slug,
                     "branchName": branch_name,
@@ -335,6 +339,8 @@ def main(
                     "updatedAt": uploaded_ts,
                     "itemCount": len(result.items),
                 }
+                if args.index_out is not None:
+                    _write_index_updates_file(args.index_out, index_updates)
 
     if args.index_out is not None:
         _write_index_updates_file(args.index_out, index_updates)
