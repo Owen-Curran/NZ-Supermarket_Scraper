@@ -78,7 +78,7 @@ SCRAPER_BROWSER_CHANNEL = _env_value("SCRAPER_BROWSER_CHANNEL", "chrome")
 SCRAPER_USER_DATA_DIR = _env_value("SCRAPER_USER_DATA_DIR", "")
 SCRAPER_TEMP_DIR = _env_value("SCRAPER_TEMP_DIR", str(BASE_DIR / ".tmp"))
 CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS = _env_float(
-    "CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS", 45.0
+    "CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS", 90.0
 )
 
 # Optional sticky proxy. Residential/ISP IPs greatly reduce challenge frequency

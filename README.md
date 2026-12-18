@@ -52,7 +52,7 @@ Optional repository variables you can set in the same place:
 | `MAX_REQUEST_DELAY_SECONDS` | `2.5` | Maximum polite delay between page fetches |
 | `INTER_STORE_DELAY_SECONDS` | `15.0` | Delay between stores on the same shard |
 | `REQUEST_TIMEOUT_SECONDS` | `30.0` | Page load timeout in seconds |
-| `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS` | `45` | Maximum wait for a Cloudflare challenge to clear |
+| `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS` | `90` | Maximum wait for each Cloudflare challenge attempt (a stalled request is attempted up to 3 times total) |
 | `SCRAPER_PROXY_SERVER` | *(unset)* | Optional sticky proxy URL (use repository secrets `SCRAPER_PROXY_USERNAME` and `SCRAPER_PROXY_PASSWORD` for proxy auth) |
 
 ### 4. Run a quick manual smoke test first
@@ -77,11 +77,13 @@ The scraper is configured to get through Cloudflare's managed challenge without 
 - It uses [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python), a stealth-patched Playwright, with real Chrome by default.
 - Chrome runs **headed by default** (`SCRAPER_HEADLESS=false`). Plain headless Chromium was tested against FreshChoice and stayed on Cloudflare's "Just a moment..." page; a headed window passed with HTTP 200.
 - The browser profile and cookies now live for the whole run instead of being cleared before every request. The scraper also visits each storefront once to establish a normal session before requesting its sitemap.
-- A `403` with `cf-mitigated: challenge` is no longer treated as an immediate store backoff. The scraper waits up to `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS`, lets Cloudflare's JavaScript run, clicks a Turnstile checkbox if one appears, and then re-requests the page. The raw XML body is requested again after clearing so Chrome's XML-viewer wrapper is never parsed as a sitemap.
+- The scraper keeps one tab open and reuses it for the whole run, so Cloudflare also sees a continuous browser session instead of a new tab for every aisle.
+- A `403` with `cf-mitigated: challenge` is no longer treated as an immediate store backoff. The scraper waits up to `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS`, lets Cloudflare's JavaScript run, clicks a Turnstile checkbox if one appears, and then re-requests the page. A stalled challenge is refreshed and the request is attempted up to 3 times total. The raw XML body is requested again after clearing so Chrome's XML-viewer wrapper is never parsed as a sitemap.
 - Images, fonts, and other page resources are no longer blocked, giving Chrome a more natural request fingerprint.
 - GitHub Actions runs the headed browser under `xvfb-run`, so no physical display is required there.
 
 Cloudflare also scores IP reputation. If a datacenter runner or server keeps getting challenged, set a sticky residential/ISP proxy through the `SCRAPER_PROXY_*` variables in [`.env.example`](.env.example) (or the repository variable/secrets listed above).
+GitHub-hosted runners use shared datacenter IPs, which are more likely to need a longer challenge wait or a proxy than a home connection. Challenge wait progress and Turnstile click counts are logged when an attempt times out.
 
 Useful local overrides:
 

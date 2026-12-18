@@ -62,10 +62,12 @@ class ChallengeFlow:
         auto_clear: bool = True,
         regular_403: bool = False,
         status: int = 403,
+        keep_challenging: bool = False,
     ) -> None:
         self.auto_clear = auto_clear
         self.regular_403 = regular_403
         self.status = status
+        self.keep_challenging = keep_challenging
         self.now = 0.0
         self.attempts = 0
         self.challenge_active = False
@@ -80,7 +82,7 @@ class ChallengeFlow:
                 "<html><body>Forbidden</body></html>",
                 {"server": "cloudflare"},
             )
-        if self.attempts == 1:
+        if self.attempts == 1 or self.keep_challenging:
             self.challenge_active = True
             page.challenge_active = True
             return FakeResponse(
@@ -189,7 +191,7 @@ class CloudflareBypassTests(unittest.TestCase):
         self.assertEqual(body, NORMAL_HTML)
         self.assertEqual(final_url, "https://nelsoncity.store.freshchoice.co.nz/category/bakery")
         self.assertEqual(flow.attempts, 2)
-        self.assertTrue(page.closed)
+        self.assertFalse(page.closed)
 
     def test_xml_reload_returns_raw_body_not_chrome_xml_viewer(self) -> None:
         flow = ChallengeFlow()
@@ -210,7 +212,7 @@ class CloudflareBypassTests(unittest.TestCase):
         self.assertEqual(flow.attempts, 2)
 
     def test_unresolved_challenge_raises_challenge_error_without_backoff(self) -> None:
-        flow = ChallengeFlow(auto_clear=False)
+        flow = ChallengeFlow(auto_clear=False, keep_challenging=True)
         page = FakePage(flow)
         context = FakeContext(page)
         scraper = self.build_scraper(flow, timeout=2.0)
@@ -224,8 +226,43 @@ class CloudflareBypassTests(unittest.TestCase):
             )
 
         self.assertNotIn("nelsoncity", scraper._backed_off_stores)
-        self.assertEqual(flow.attempts, 1)
-        self.assertTrue(page.closed)
+        self.assertEqual(flow.attempts, 3)
+        self.assertFalse(page.closed)
+
+    def test_stalled_challenge_retries_with_a_fresh_request(self) -> None:
+        flow = ChallengeFlow(auto_clear=False)
+        page = FakePage(flow)
+        context = FakeContext(page)
+        scraper = self.build_scraper(flow, timeout=2.0)
+
+        status, body, _final_url = scraper._fetch_url(
+            "nelsoncity",
+            "https://nelsoncity.store.freshchoice.co.nz/category/bakery",
+            context,
+            wait_for_products=False,
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body, NORMAL_HTML)
+        self.assertEqual(flow.attempts, 2)
+
+    def test_consecutive_fetches_reuse_one_browser_tab(self) -> None:
+        flow = ChallengeFlow()
+        page = FakePage(flow)
+        context = FakeContext(page)
+        scraper = self.build_scraper(flow)
+
+        for _ in range(2):
+            status, _body, _final_url = scraper._fetch_url(
+                "nelsoncity",
+                "https://nelsoncity.store.freshchoice.co.nz/category/bakery",
+                context,
+                wait_for_products=False,
+            )
+            self.assertEqual(status, 200)
+
+        self.assertEqual(len(context.pages), 1)
+        self.assertFalse(page.closed)
 
     def test_regular_403_still_triggers_store_level_backoff(self) -> None:
         flow = ChallengeFlow(regular_403=True)

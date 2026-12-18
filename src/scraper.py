@@ -53,6 +53,7 @@ _CHALLENGE_STATUS_CODES = {403, 429, 503}
 _CHALLENGE_POLL_SECONDS = 0.5
 _TURNSTILE_FIRST_CLICK_SECONDS = 3.0
 _TURNSTILE_CLICK_INTERVAL_SECONDS = 5.0
+_CHALLENGE_LOAD_ATTEMPTS = 3
 
 _CORE_FOOD_DEPARTMENTS = frozenset(
     {
@@ -620,6 +621,7 @@ class MyfoodlinkScraper:
 
         self._playwright: Optional[Playwright] = None
         self._context: Optional[BrowserContext] = None
+        self._page: Optional[Any] = None
         self._temporary_profile_dir: Optional[Path] = None
 
     def __enter__(self) -> "MyfoodlinkScraper":
@@ -635,6 +637,7 @@ class MyfoodlinkScraper:
                 self._context.close()
             finally:
                 self._context = None
+                self._page = None
         if self._playwright is not None:
             try:
                 self._playwright.stop()
@@ -716,6 +719,7 @@ class MyfoodlinkScraper:
         try:
             self._playwright = sync_playwright().start()
             self._context = self._launch_context(profile_dir)
+            self._page = None
             self._context.set_default_timeout(int(self.timeout * 1000))
         except Exception:
             self.close()
@@ -731,6 +735,17 @@ class MyfoodlinkScraper:
     def _new_context(self) -> BrowserContext:
         """Return the one persistent browser context shared by the whole run."""
         return self._ensure_context()
+
+    def _get_work_page(self, context: BrowserContext) -> Any:
+        """Reuse one tab so Cloudflare sees the same normal browsing session."""
+        if self._page is not None:
+            is_closed = getattr(self._page, "is_closed", None)
+            if is_closed is None or not is_closed():
+                return self._page
+
+        pages = getattr(context, "pages", [])
+        self._page = pages[0] if pages else context.new_page()
+        return self._page
 
     def _polite_delay(self) -> None:
         """Sleep a randomized polite interval between consecutive requests."""
@@ -789,6 +804,7 @@ class MyfoodlinkScraper:
         started = self._clock()
         deadline = started + self.challenge_timeout
         next_click_at = started + _TURNSTILE_FIRST_CLICK_SECONDS
+        click_count = 0
 
         while True:
             try:
@@ -814,10 +830,19 @@ class MyfoodlinkScraper:
 
             now = self._clock()
             if now >= deadline:
+                logger.warning(
+                    "Cloudflare challenge still active after %.1fs at %s "
+                    "(title=%r, Turnstile clicks=%d).",
+                    now - started,
+                    url,
+                    title,
+                    click_count,
+                )
                 return False
 
             if now >= next_click_at:
                 clicked = self._try_click_turnstile(page)
+                click_count += int(clicked)
                 logger.debug(
                     "Cloudflare challenge still active after %.1fs; clicked=%s.",
                     now - started,
@@ -864,7 +889,7 @@ class MyfoodlinkScraper:
         is_xml: bool,
     ) -> Tuple[int, str, str, Dict[str, str]]:
         """Load a URL, waiting out a Cloudflare managed challenge when present."""
-        for _attempt in range(3):
+        for attempt in range(1, _CHALLENGE_LOAD_ATTEMPTS + 1):
             status, body, final_url, headers = self._load_document(page, url, is_xml)
             if not _is_cloudflare_challenge_response(status, headers, body):
                 return status, body, final_url, headers
@@ -878,10 +903,24 @@ class MyfoodlinkScraper:
                 self.challenge_timeout,
             )
             if not self._wait_for_cloudflare_challenge(page, final_url):
+                if attempt < _CHALLENGE_LOAD_ATTEMPTS:
+                    logger.warning(
+                        "[%s] Cloudflare challenge stayed active; refreshing for "
+                        "attempt %d/%d.",
+                        store_slug,
+                        attempt + 1,
+                        _CHALLENGE_LOAD_ATTEMPTS,
+                    )
+                    continue
                 raise StoreChallengeError(store_slug, final_url)
 
             # Re-request with the now-cleared browser session. This also gets
             # the raw XML body instead of Chrome's XML-viewer HTML wrapper.
+        # The final allowed wait may have just cleared the challenge; still
+        # request the page once so that clearance is not discarded.
+        status, body, final_url, headers = self._load_document(page, url, is_xml)
+        if not _is_cloudflare_challenge_response(status, headers, body):
+            return status, body, final_url, headers
         raise StoreChallengeError(store_slug, final_url)
 
     def _fetch_url(
@@ -903,49 +942,46 @@ class MyfoodlinkScraper:
             status, body, final_url = self._fetch_fn(store_slug, url, is_xml)
         else:
             assert context is not None
-            page = context.new_page()
-            try:
-                status, body, final_url, headers = self._load_past_cloudflare(
-                    page,
-                    store_slug,
-                    url,
-                    is_xml,
-                )
+            page = self._get_work_page(context)
+            status, body, final_url, headers = self._load_past_cloudflare(
+                page,
+                store_slug,
+                url,
+                is_xml,
+            )
 
-                if (
-                    not is_xml
-                    and wait_for_products
-                    and status < 400
-                    and page.locator(
-                        ".TalkerGrid__Item .talker, .ProductDetail"
-                    ).count()
-                    == 0
-                    and not _has_r18_age_gate(body)
-                ):
-                    try:
-                        page.wait_for_selector(
-                            ".TalkerGrid__Item .talker, .ProductDetail",
-                            timeout=1500,
-                        )
-                    except PlaywrightTimeoutError:
-                        pass
-                    body = page.content()
+            if (
+                not is_xml
+                and wait_for_products
+                and status < 400
+                and page.locator(
+                    ".TalkerGrid__Item .talker, .ProductDetail"
+                ).count()
+                == 0
+                and not _has_r18_age_gate(body)
+            ):
+                try:
+                    page.wait_for_selector(
+                        ".TalkerGrid__Item .talker, .ProductDetail",
+                        timeout=1500,
+                    )
+                except PlaywrightTimeoutError:
+                    pass
+                body = page.content()
 
-                    # A challenge can replace the first response after
-                    # DOMContentLoaded. Wait for it and re-request the URL.
-                    if _is_cloudflare_challenge_response(status, headers, body):
-                        if not self._wait_for_cloudflare_challenge(page, final_url):
-                            raise StoreChallengeError(store_slug, final_url)
-                        status, body, final_url, headers = (
-                            self._load_past_cloudflare(
-                                page,
-                                store_slug,
-                                url,
-                                is_xml,
-                            )
+                # A challenge can replace the first response after
+                # DOMContentLoaded. Wait for it and re-request the URL.
+                if _is_cloudflare_challenge_response(status, headers, body):
+                    if not self._wait_for_cloudflare_challenge(page, final_url):
+                        raise StoreChallengeError(store_slug, final_url)
+                    status, body, final_url, headers = (
+                        self._load_past_cloudflare(
+                            page,
+                            store_slug,
+                            url,
+                            is_xml,
                         )
-            finally:
-                page.close()
+                    )
 
         if status in _BACKOFF_STATUS_CODES:
             self._backed_off_stores[store_slug] = status
