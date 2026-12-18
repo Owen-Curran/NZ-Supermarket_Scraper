@@ -26,6 +26,11 @@ on:
         required: false
         default: ''
         type: string
+      use_warp:
+        description: 'Route scrape traffic through Cloudflare WARP'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -130,6 +135,51 @@ jobs:
           pip install -r requirements.txt
           patchright install --with-deps chromium
 
+      - name: Connect Cloudflare WARP
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.use_warp }}
+        run: |
+          set -euo pipefail
+
+          echo "Direct runner egress:"
+          curl -fsS --max-time 15 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|colo|warp)=' || true
+
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cloudflare-warp
+          sudo systemctl enable --now warp-svc || sudo service warp-svc start
+
+          registered=false
+          for i in 1 2 3 4 5; do
+            if warp-cli --accept-tos registration new; then registered=true; break; fi
+            sleep 3
+          done
+          if [ "$registered" != true ]; then
+            echo "::error::Cloudflare WARP registration failed"
+            warp-cli --accept-tos status || true
+            exit 1
+          fi
+
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos connect
+
+          warp_ready=false
+          for i in $(seq 1 30); do
+            trace=$(curl -fsS --max-time 8 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace || true)
+            if printf '%s\n' "$trace" | grep -q '^warp=on$'; then
+              warp_ready=true
+              break
+            fi
+            sleep 2
+          done
+          printf '%s\n' "$trace" | grep -E '^(ip|loc|colo|warp)=' || true
+          if [ "$warp_ready" != true ]; then
+            echo "::error::Cloudflare WARP did not become ready"
+            warp-cli --accept-tos status || true
+            exit 1
+          fi
+          echo "Cloudflare WARP is active via SOCKS5 at 127.0.0.1:40000"
+
       - name: Run FreshChoice scraper shard
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
@@ -144,7 +194,7 @@ jobs:
           # Cloudflare's managed challenge blocks stock headless Chromium.
           # xvfb-run provides a real display for headed Chrome on the runner.
           SCRAPER_HEADLESS: 'false'
-          SCRAPER_PROXY_SERVER: ${{ vars.SCRAPER_PROXY_SERVER }}
+          SCRAPER_PROXY_SERVER: ${{ (github.event_name != 'workflow_dispatch' || inputs.use_warp) && 'socks5://127.0.0.1:40000' || vars.SCRAPER_PROXY_SERVER }}
           SCRAPER_PROXY_USERNAME: ${{ secrets.SCRAPER_PROXY_USERNAME }}
           SCRAPER_PROXY_PASSWORD: ${{ secrets.SCRAPER_PROXY_PASSWORD }}
           STORES_ARG: ${{ needs.plan.outputs.stores_arg }}

@@ -53,7 +53,7 @@ Optional repository variables you can set in the same place:
 | `INTER_STORE_DELAY_SECONDS` | `15.0` | Delay between stores on the same shard |
 | `REQUEST_TIMEOUT_SECONDS` | `30.0` | Page load timeout in seconds |
 | `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS` | `90` | Maximum wait for each Cloudflare challenge attempt (a stalled request is attempted up to 3 times total) |
-| `SCRAPER_PROXY_SERVER` | *(unset)* | Optional sticky proxy URL (use repository secrets `SCRAPER_PROXY_USERNAME` and `SCRAPER_PROXY_PASSWORD` for proxy auth) |
+| `SCRAPER_PROXY_SERVER` | *(unset)* | Optional fallback sticky proxy URL when WARP is disabled (use repository secrets `SCRAPER_PROXY_USERNAME` and `SCRAPER_PROXY_PASSWORD` for proxy auth) |
 
 ### 4. Run a quick manual smoke test first
 
@@ -64,9 +64,12 @@ FreshChoice runs behind Cloudflare, so run a fast 1-store dry run from GitHub fi
    - `stores`: `nelsoncity`
    - `dry_run`: `true`
    - `max_aisles`: `2`
+   - `use_warp`: checked
 3. Click **Run workflow**, wait ~1–2 minutes, and inspect the job logs and downloadable `dry-run-shard-0` artifact to verify items were parsed without `403`/`429` or challenge gates.
 
 Once that succeeds, you can trigger a live manual run (`dry_run: false`) or let the `0 13 * * *` daily cron run automatically.
+
+By default, every scrape runner connects to free Cloudflare WARP and sends only the scraper traffic through WARP's local SOCKS5 proxy at `127.0.0.1:40000`. Scheduled runs use WARP automatically; untick `use_warp` for a manual run to use the fallback `SCRAPER_PROXY_SERVER` (or the runner's direct connection).
 
 ---
 
@@ -83,7 +86,7 @@ The scraper is configured to get through Cloudflare's managed challenge without 
 - GitHub Actions runs the headed browser under `xvfb-run`, so no physical display is required there.
 
 Cloudflare also scores IP reputation. If a datacenter runner or server keeps getting challenged, set a sticky residential/ISP proxy through the `SCRAPER_PROXY_*` variables in [`.env.example`](.env.example) (or the repository variable/secrets listed above).
-GitHub-hosted runners use shared datacenter IPs, which are more likely to need a longer challenge wait or a proxy than a home connection. Challenge wait progress and Turnstile click counts are logged when an attempt times out.
+GitHub-hosted runners use shared datacenter IPs, which are more likely to need a longer challenge wait or a proxy than a home connection. WARP changes the runner's exit IP, but its consumer VPN addresses are also shared and Cloudflare may still challenge them. Challenge wait progress and Turnstile click counts are logged when an attempt times out.
 
 Useful local overrides:
 
