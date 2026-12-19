@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       chain:
-        description: "Chain slug: freshchoice, newworld, or both (blank: SCRAPE_CHAIN, else both)"
+        description: "Chain slug: freshchoice, newworld, paknsave, or both (blank: SCRAPE_CHAIN, else both)"
         required: false
         default: ''
         type: string
@@ -79,7 +79,7 @@ jobs:
           CHAIN: ${{ inputs.chain || vars.SCRAPE_CHAIN || 'both' }}
         run: |
           if [ "${CHAIN,,}" = "both" ] || [ "${CHAIN,,}" = "all" ] || [ "$CHAIN" = "*" ]; then
-            CHAINS=(freshchoice newworld)
+            CHAINS=(freshchoice newworld paknsave)
           else
             CHAINS=("$CHAIN")
           fi

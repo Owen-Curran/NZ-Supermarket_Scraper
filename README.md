@@ -5,6 +5,7 @@ Modular multi-chain New Zealand supermarket scraper that crawls per-store produc
 Currently registered chains:
 - `freshchoice` — FreshChoice (Myfoodlink storefront crawler via Patchright/Chrome; store registry in [`stores/freshchoice.json`](stores/freshchoice.json))
 - `newworld` — New World (public guest catalogue API; 149-store registry in [`stores/newworld.json`](stores/newworld.json))
+- `paknsave` — Pak'nSave (public guest catalogue API; 58-store registry in [`stores/paknsave.json`](stores/paknsave.json))
 
 ---
 
@@ -14,6 +15,7 @@ Currently registered chains:
 stores/
   freshchoice.json        # storeSlug -> branchName map for FreshChoice
   newworld.json           # storeSlug -> branchName map for New World
+  paknsave.json           # storeSlug -> branchName map for Pak'nSave
 src/
   config.py               # Shared env config and per-chain store loaders
   r2_sync.py              # Per-chain R2 uploads & local out/<chain>/ exports
@@ -24,6 +26,7 @@ src/
     base.py               # BaseSupermarketScraper, StoreScrapeResult, normalizers
     freshchoice.py        # FreshChoice Myfoodlink scraper implementation
     newworld.py           # New World guest API scraper + store-directory sync
+    paknsave.py           # Pak'nSave guest API scraper + store-directory sync
 ```
 
 ---
@@ -70,19 +73,19 @@ In your GitHub repository, open **Settings → Secrets and variables → Actions
 
 ### 3. Switch easily between chains and stores
 
-Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_CHAIN`** / **`SCRAPE_STORES`**. Scheduled runs scrape both chains unless you opt into a single chain:
+Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_CHAIN`** / **`SCRAPE_STORES`**. Scheduled runs scrape every registered chain unless you opt into a single chain:
 
-- **Both chains (default):** leave `SCRAPE_CHAIN` unset, or set it (or the manual `chain` input) to `both`, `all`, or `*`. FreshChoice and New World each get their own shard matrix and their own index merge; the default matrix has 40 shards (20 per chain).
-- **One chain:** set `SCRAPE_CHAIN` to `freshchoice` or `newworld`, or pass that slug in the manual `chain` input. The manual input takes precedence over the repository variable.
-- **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs, e.g. `nelsoncity,queenstown`. In both-chains mode each slug is matched against each chain's registry: matching stores are scraped, chains without a match are skipped, and a shared slug such as `papakura` runs that branch in both chains. A slug not found in any selected chain fails the plan.
+- **All chains (default):** leave `SCRAPE_CHAIN` unset, or set it (or the manual `chain` input) to `both`, `all`, or `*`. FreshChoice, New World, and Pak'nSave each get their own shard matrix and their own index merge; the default matrix has 60 shards (20 per chain). The historical `both` value now means every registered chain.
+- **One chain:** set `SCRAPE_CHAIN` to `freshchoice`, `newworld`, or `paknsave`, or pass that slug in the manual `chain` input. The manual input takes precedence over the repository variable.
+- **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs, e.g. `nelsoncity,queenstown`. In all-chains mode each slug is matched against each chain's registry: matching stores are scraped, chains without a match are skipped, and a shared slug such as `papakura` runs that branch in every chain that has it. A slug not found in any selected chain fails the plan.
 - **All stores for the selected chain(s):** leave `SCRAPE_STORES` **blank/unset** or set it to `all` / `*`. Each selected chain is automatically split across up to 20 parallel shards, then each chain merges its own shard indexes into `stores/{chain}/index.json`.
 
 Optional repository variables you can set in the same place:
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `SCRAPE_CHAIN` | `both` | `freshchoice`, `newworld`, or `both` (`all` / `*` are aliases for both) |
-| `SCRAPE_STORES` | *(unset = all)* | Comma-separated store slugs, or `all` / `*`; in both mode, matched per chain |
+| `SCRAPE_CHAIN` | `both` | `freshchoice`, `newworld`, `paknsave`, or `both` (`all` / `*` are aliases for every registered chain) |
+| `SCRAPE_STORES` | *(unset = all)* | Comma-separated store slugs, or `all` / `*`; in `both` mode, matched per chain |
 | `SCRAPE_SHARDS` | *(auto per chain: 1 for <6 stores, up to 20 for 6+)* | Override each chain's parallel shard count (`1`–`20`) |
 | `SYNC_STORES` | `true` | Set to `false` to skip refreshing `stores/<chain>.json` for the selected chain(s) before scraping |
 | `MIN_REQUEST_DELAY_SECONDS` | `1.2` | Minimum polite delay between page fetches |
@@ -105,13 +108,14 @@ Run a fast 1-store dry run from GitHub first:
    - `use_warp`: checked
 3. Click **Run workflow**, wait ~1–2 minutes, and inspect the job logs and downloadable `dry-run-freshchoice-shard-0` artifact (`out/freshchoice/`) to verify items were parsed without `403`/`429` or challenge gates.
 
-Once that succeeds, you can trigger a live manual run (`dry_run: false`) or let the `0 13 * * *` daily cron run automatically. The daily cron uses the default `both` selection, so it scrapes FreshChoice and New World in parallel. For a both-chains dry run from the Actions page, set `chain: both` (or leave it blank when `SCRAPE_CHAIN` is unset) and inspect the per-chain artifacts such as `dry-run-freshchoice-shard-0` and `dry-run-newworld-shard-0`. Challenge diagnostics and shard-index artifacts are also chain-scoped.
+Once that succeeds, you can trigger a live manual run (`dry_run: false`) or let the `0 13 * * *` daily cron run automatically. The daily cron uses the default `both` selection, so it scrapes FreshChoice, New World, and Pak'nSave in parallel. For an all-chains dry run from the Actions page, set `chain: both` (or leave it blank when `SCRAPE_CHAIN` is unset) and inspect the per-chain artifacts such as `dry-run-freshchoice-shard-0`, `dry-run-newworld-shard-0`, and `dry-run-paknsave-shard-0`. Challenge diagnostics and shard-index artifacts are also chain-scoped.
 
 For New World, use the same workflow with `chain: newworld` and a store such as
 `papakura`. It uses the public HTTPS API directly, so no browser challenge
-handling is needed for that chain. A both-chains specific-store run is also
-possible: `chain: both` and `stores: papakura` scrapes the Papakura branch in
-each chain that has it.
+handling is needed for that chain. For Pak'nSave, use `chain: paknsave` with a
+store such as `papakura`; it also uses the public guest HTTPS API. An
+all-chains specific-store run is also possible: `chain: both` and
+`stores: papakura` scrapes the Papakura branch in each chain that has it.
 
 By default, every scrape runner connects to free Cloudflare WARP and sends only the scraper traffic through WARP's local SOCKS5 proxy at `127.0.0.1:40000`. Scheduled runs use WARP automatically; untick `use_warp` for a manual run to use the fallback `SCRAPER_PROXY_SERVER` (or the runner's direct connection).
 
@@ -203,6 +207,50 @@ The New World scraper uses the same public guest catalogue API as
 
 ---
 
+## Pak'nSave Scraper Notes (public guest API)
+
+The Pak'nSave scraper uses the same public Foodstuffs guest catalogue platform
+as [paknsave.co.nz](https://www.paknsave.co.nz). It does not need a customer
+account or a browser.
+
+- `--sync-stores` fetches the online store directory from
+  `GET https://api-prod.paknsave.co.nz/v1/edge/store` and writes the active
+  stores to [`stores/paknsave.json`](stores/paknsave.json) (currently 58 stores).
+  Slugs are the branch name without the `PAK'nSAVE` banner, spaces, apostrophes,
+  or punctuation (for example `PAK'nSAVE Cameron Road` is `cameronroad`). The API
+  occasionally omits the banner apostrophe (`PAKnSAVE Wairau Road`); the display
+  name is normalised to `PAK'nSAVE` either way.
+- Each run obtains a short-lived guest bearer token from
+  `POST https://www.paknsave.co.nz/api/user/get-current-user`. The token is
+  reused across requests, refreshed before expiry, and refreshed immediately on
+  a `401`.
+- Product searches are scoped to one store and walk the store's
+  `GET /v1/edge/store/{storeId}/categories` tree. The storefront caps any single
+  search at 1,000 results and accepts at most 50 results per page. A capped
+  department is split into its child categories; a still-capped leaf is split
+  by its brand facets.
+- Two small supplemental sweeps cover products that have no category tree:
+  uncategorised products and tobacco products. Both are deduplicated by product
+  ID against the department results. They run for full-store crawls, not for a
+  deliberately partial `--max-aisles` run.
+- `--max-aisles N` limits the number of top-level departments crawled.
+  Promotional and seasonal tiles (`Super Deals Week 1`, `Featured`, and similar
+  deal tiles) are moved behind the regular grocery departments so the default
+  two-department dry run is useful.
+- Titles combine brand, product name, and pack size where the API provides
+  them. `price` is the shelf price `singlePrice.price` (the API reports cents).
+  `unitText` is `each` or `per kg`; `unitPriceText` comes from
+  `singlePrice.comparativePrice`; images use the Foodstuffs `a.fsimg.co.nz`
+  product-image URL built from the SKU. Separate offers in `promotions`
+  (multi-buys and promotional prices) are not folded into the snapshot, matching
+  the New World scraper.
+- Pak'nSave requests use `httpx` rather than a browser. They still honour
+  `MIN_REQUEST_DELAY_SECONDS`, `MAX_REQUEST_DELAY_SECONDS`,
+  `REQUEST_TIMEOUT_SECONDS`, and the `SCRAPER_PROXY_*` settings, including the
+  existing Cloudflare WARP SOCKS proxy in CI.
+
+---
+
 ## Local CLI Reference
 
 ```powershell
@@ -226,4 +274,13 @@ The New World scraper uses the same public guest catalogue API as
 
 # Full New World scrape for one store and upload to R2 (stores/newworld/)
 .\.venv\Scripts\python.exe -m src.main --chain newworld --store papakura
+
+# Refresh the Pak'nSave store directory
+.\.venv\Scripts\python.exe -m src.main --chain paknsave --sync-stores
+
+# Pak'nSave dry run (two top-level grocery departments, writes to out/paknsave/)
+.\.venv\Scripts\python.exe -m src.main --chain paknsave --dry-run --store papakura --max-aisles 2
+
+# Full Pak'nSave scrape for one store and upload to R2 (stores/paknsave/)
+.\.venv\Scripts\python.exe -m src.main --chain paknsave --store papakura
 ```

@@ -12,10 +12,12 @@ from src.config import (
     normalize_chain_name,
     sync_freshchoice_stores_file,
     sync_newworld_stores_file,
+    sync_paknsave_stores_file,
 )
 from src.scrapers.base import BaseSupermarketScraper, StoreScrapeResult
 from src.scrapers.freshchoice import MyfoodlinkScraper
 from src.scrapers.newworld import NewWorldScraper
+from src.scrapers.paknsave import PakNSaveScraper
 
 
 @dataclass(frozen=True)
@@ -29,8 +31,8 @@ class ChainSpec:
     sync_stores_fn: Optional[Callable[[Path], Dict[str, str]]] = None
 
 
-# Register additional supermarket chains here (e.g. "paknsave", "woolworths") once
-# their BaseSupermarketScraper subclass and stores/<chain>.json file are added.
+# Register additional supermarket chains here (e.g. "woolworths") once their
+# BaseSupermarketScraper subclass and stores/<chain>.json file are added.
 CHAINS: Dict[str, ChainSpec] = {
     "freshchoice": ChainSpec(
         name="freshchoice",
@@ -45,6 +47,13 @@ CHAINS: Dict[str, ChainSpec] = {
         stores_file=get_stores_file("newworld"),
         scraper_cls=NewWorldScraper,
         sync_stores_fn=sync_newworld_stores_file,
+    ),
+    "paknsave": ChainSpec(
+        name="paknsave",
+        display_name="Pak'nSave",
+        stores_file=get_stores_file("paknsave"),
+        scraper_cls=PakNSaveScraper,
+        sync_stores_fn=sync_paknsave_stores_file,
     ),
 }
 

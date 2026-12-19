@@ -253,6 +253,10 @@ class MultiChainCliAndCiPlanTests(unittest.TestCase):
         self.assertIn("freshchoice", by_name)
         self.assertEqual(by_name["freshchoice"]["storesFile"], "stores/freshchoice.json")
         self.assertTrue(by_name["freshchoice"]["supportsStoreSync"])
+        self.assertIn("newworld", by_name)
+        self.assertIn("paknsave", by_name)
+        self.assertEqual(by_name["paknsave"]["storesFile"], "stores/paknsave.json")
+        self.assertTrue(by_name["paknsave"]["supportsStoreSync"])
 
     def test_custom_chain_dry_run_merge_and_error_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

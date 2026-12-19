@@ -223,3 +223,13 @@ def sync_newworld_stores_file(
     from src.scrapers.newworld import sync_newworld_stores_file as _sync
 
     return _sync(stores_path or get_stores_file("newworld"))
+
+
+def sync_paknsave_stores_file(
+    stores_path: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Refresh stores/paknsave.json via the public Pak'nSave store API."""
+    # Imported lazily to avoid a config <-> scrapers circular import.
+    from src.scrapers.paknsave import sync_paknsave_stores_file as _sync
+
+    return _sync(stores_path or get_stores_file("paknsave"))

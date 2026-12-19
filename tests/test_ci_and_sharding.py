@@ -258,10 +258,12 @@ class MultiChainCiPlanTests(unittest.TestCase):
         self.stores_by_chain = {
             "freshchoice": load_stores(get_stores_file("freshchoice")),
             "newworld": load_stores(get_stores_file("newworld")),
+            "paknsave": load_stores(get_stores_file("paknsave")),
         }
         self.stores_files = {
             "freshchoice": "stores/freshchoice.json",
             "newworld": "stores/newworld.json",
+            "paknsave": "stores/paknsave.json",
         }
 
     def test_all_chains_build_independent_full_store_plans(self) -> None:
@@ -271,9 +273,9 @@ class MultiChainCiPlanTests(unittest.TestCase):
         )
 
         self.assertEqual(plan["chain"], "both")
-        self.assertEqual(plan["chains"], ["freshchoice", "newworld"])
+        self.assertEqual(plan["chains"], ["freshchoice", "newworld", "paknsave"])
         self.assertEqual(plan["mode"], "all")
-        self.assertEqual(plan["shard_count"], 40)
+        self.assertEqual(plan["shard_count"], 60)
         self.assertEqual(
             plan["store_count"],
             sum(len(stores) for stores in self.stores_by_chain.values()),
@@ -283,6 +285,7 @@ class MultiChainCiPlanTests(unittest.TestCase):
             [
                 ("freshchoice", len(self.stores_by_chain["freshchoice"]), 20),
                 ("newworld", len(self.stores_by_chain["newworld"]), 20),
+                ("paknsave", len(self.stores_by_chain["paknsave"]), 20),
             ],
         )
         for item in plan["plans"]:
@@ -292,12 +295,12 @@ class MultiChainCiPlanTests(unittest.TestCase):
             self.assertEqual(item["shards"], list(range(20)))
 
         matrix = build_scrape_matrix(plan["plans"])
-        self.assertEqual(len(matrix), 40)
+        self.assertEqual(len(matrix), 60)
         self.assertEqual(
             {(entry["chain"], entry["shard_index"]) for entry in matrix},
             {
                 (chain, shard_index)
-                for chain in ("freshchoice", "newworld")
+                for chain in ("freshchoice", "newworld", "paknsave")
                 for shard_index in range(20)
             },
         )
@@ -457,22 +460,26 @@ class MultiChainCiPlanTests(unittest.TestCase):
                 for line in gh_output.read_text(encoding="utf-8").splitlines()
             )
             self.assertEqual(output["chain"], "both")
-            self.assertEqual(json.loads(output["chains_json"]), ["freshchoice", "newworld"])
+            self.assertEqual(
+                json.loads(output["chains_json"]),
+                ["freshchoice", "newworld", "paknsave"],
+            )
             matrix = json.loads(output["scrape_matrix_json"])
-            self.assertEqual(len(matrix), 40)
+            self.assertEqual(len(matrix), 60)
             self.assertEqual(
                 {entry["chain"] for entry in matrix},
-                {"freshchoice", "newworld"},
+                {"freshchoice", "newworld", "paknsave"},
             )
-            self.assertEqual(output["store_count"], "223")
-            self.assertEqual(output["shard_count"], "40")
+            self.assertEqual(output["store_count"], "281")
+            self.assertEqual(output["shard_count"], "60")
             self.assertEqual(output["stores_file"], "")
 
             summary_text = gh_summary.read_text(encoding="utf-8")
             self.assertIn("| Chain | Stores | Parallel Shards | Stores Filter |", summary_text)
             self.assertIn("| `freshchoice` | All (74 stores) | 20 | `all` |", summary_text)
             self.assertIn("| `newworld` | All (149 stores) | 20 | `all` |", summary_text)
-            self.assertIn("Total shards: 40", summary_text)
+            self.assertIn("| `paknsave` | All (58 stores) | 20 | `all` |", summary_text)
+            self.assertIn("Total shards: 60", summary_text)
 
     def test_main_accepts_all_chain_aliases_and_rejects_stores_file_override(self) -> None:
         for alias in ("all", "*"):
@@ -497,7 +504,7 @@ class MultiChainCiPlanTests(unittest.TestCase):
                     self.assertEqual(ci_plan_main(["--chain", alias]), 0)
                 self.assertEqual(
                     json.loads(buf.getvalue())["chains"],
-                    ["freshchoice", "newworld"],
+                    ["freshchoice", "newworld", "paknsave"],
                 )
 
         stderr = io.StringIO()
