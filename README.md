@@ -4,6 +4,7 @@ Modular multi-chain New Zealand supermarket scraper that crawls per-store produc
 
 Currently registered chains:
 - `freshchoice` — FreshChoice (Myfoodlink storefront crawler via Patchright/Chrome; store registry in [`stores/freshchoice.json`](stores/freshchoice.json))
+- `newworld` — New World (public guest catalogue API; 149-store registry in [`stores/newworld.json`](stores/newworld.json))
 
 ---
 
@@ -12,6 +13,7 @@ Currently registered chains:
 ```text
 stores/
   freshchoice.json        # storeSlug -> branchName map for FreshChoice
+  newworld.json           # storeSlug -> branchName map for New World
 src/
   config.py               # Shared env config and per-chain store loaders
   r2_sync.py              # Per-chain R2 uploads & local out/<chain>/ exports
@@ -21,6 +23,7 @@ src/
     __init__.py           # Chain registry (CHAINS, get_chain, create_scraper)
     base.py               # BaseSupermarketScraper, StoreScrapeResult, normalizers
     freshchoice.py        # FreshChoice Myfoodlink scraper implementation
+    newworld.py           # New World guest API scraper + store-directory sync
 ```
 
 ---
@@ -69,7 +72,7 @@ In your GitHub repository, open **Settings → Secrets and variables → Actions
 
 Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_CHAIN`** / **`SCRAPE_STORES`**:
 
-- **Chain:** set `SCRAPE_CHAIN` to a registered chain slug (defaults to `freshchoice`), or pass `chain` when running manually.
+- **Chain:** set `SCRAPE_CHAIN` to a registered chain slug (`freshchoice` by default, or `newworld`), or pass `chain` when running manually.
 - **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs from `stores/<chain>.json`, e.g. `nelsoncity,queenstown` (uses 1 runner automatically).
 - **All stores for the chain:** leave `SCRAPE_STORES` **blank/unset** or set it to `all` (automatically splits across 20 parallel shards and merges `stores/{chain}/index.json` at the end).
 
@@ -102,6 +105,10 @@ Run a fast 1-store dry run from GitHub first:
 3. Click **Run workflow**, wait ~1–2 minutes, and inspect the job logs and downloadable `dry-run-shard-0` artifact (`out/freshchoice/`) to verify items were parsed without `403`/`429` or challenge gates.
 
 Once that succeeds, you can trigger a live manual run (`dry_run: false`) or let the `0 13 * * *` daily cron run automatically.
+
+For New World, use the same workflow with `chain: newworld` and a store such as
+`papakura`. It uses the public HTTPS API directly, so no browser challenge
+handling is needed for that chain.
 
 By default, every scrape runner connects to free Cloudflare WARP and sends only the scraper traffic through WARP's local SOCKS5 proxy at `127.0.0.1:40000`. Scheduled runs use WARP automatically; untick `use_warp` for a manual run to use the fallback `SCRAPER_PROXY_SERVER` (or the runner's direct connection).
 
@@ -154,6 +161,45 @@ If Google Chrome is not installed, install Patchright's bundled fallback browser
 
 ---
 
+## New World Scraper Notes (public guest API)
+
+The New World scraper uses the same public guest catalogue API as
+[newworld.co.nz](https://www.newworld.co.nz). It does not need a customer account.
+
+- `--sync-stores` fetches the online store directory from the API and writes the
+  active stores to `stores/newworld.json`. Slugs are the branch name without the
+  `New World` prefix, spaces, or punctuation (for example, `New World Papakura`
+  is `papakura`).
+- Each run obtains a short-lived guest bearer token from
+  `POST https://www.newworld.co.nz/api/user/get-current-user`. The token is reused
+  across requests, refreshed before expiry, and refreshed immediately on a `401`.
+- Product searches are scoped to one store and walked through the store's
+  `GET /v1/edge/store/{storeId}/categories` tree. The storefront caps any single
+  search at 1,000 results and accepts at most 50 results per page. A capped
+  department is split into its child categories; a still-capped leaf is split by
+  its brand facets.
+- Two small supplemental sweeps cover products that have no category tree:
+  uncategorised products and tobacco products. Both are deduplicated by product
+  ID against the department results. They run for full-store crawls, not for a
+  deliberately partial `--max-aisles` run.
+- `--max-aisles N` limits the number of top-level departments crawled. Seasonal
+  tiles (`Cracker Deals` and `Christmas`) are moved behind the regular grocery
+  departments so the default two-department dry run is useful. A full New World
+  store is around 13,000–14,000 products, so `--max-aisles 2` is only a smoke
+  test.
+- Titles combine brand, product name, and pack size where the API provides
+  them. `price` is the store-specific `singlePrice.price` (the API reports cents);
+  `unitText` is `each` or `per kg`; `unitPriceText` comes from the API's
+  comparative price; and images use New World's `a.fsimg.co.nz` product-image
+  URL. The snapshot keeps the current selling price but not separate multi-buy
+  promotion fields.
+- New World requests use `httpx` rather than a browser. They still honour
+  `MIN_REQUEST_DELAY_SECONDS`, `MAX_REQUEST_DELAY_SECONDS`,
+  `REQUEST_TIMEOUT_SECONDS`, and the `SCRAPER_PROXY_*` settings. SOCKS support is
+  included in `requirements.txt` so the existing Cloudflare WARP proxy works.
+
+---
+
 ## Local CLI Reference
 
 ```powershell
@@ -168,4 +214,13 @@ If Google Chrome is not installed, install Patchright's bundled fallback browser
 
 # Refresh stores/freshchoice.json from baskt.nz
 .\.venv\Scripts\python.exe -m src.main --chain freshchoice --sync-stores
+
+# Refresh the New World store directory
+.\.venv\Scripts\python.exe -m src.main --chain newworld --sync-stores
+
+# New World dry run (three top-level departments, writes to out/newworld/)
+.\.venv\Scripts\python.exe -m src.main --chain newworld --dry-run --store papakura --max-aisles 3
+
+# Full New World scrape for one store and upload to R2 (stores/newworld/)
+.\.venv\Scripts\python.exe -m src.main --chain newworld --store papakura
 ```
