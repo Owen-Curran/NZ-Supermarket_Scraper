@@ -7,12 +7,18 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from src.ci_plan import MAX_SHARDS, build_scrape_plan, main as ci_plan_main
-from src.config import STORES_FILE, load_stores
+from src.ci_plan import (
+    MAX_SHARDS,
+    build_multi_chain_plan,
+    build_scrape_matrix,
+    build_scrape_plan,
+    main as ci_plan_main,
+)
+from src.config import STORES_FILE, get_stores_file, load_stores
 from src.main import (
     load_index_updates_from_dir,
     main as cli_main,
@@ -245,6 +251,266 @@ class CiPlanTests(unittest.TestCase):
             self.assertIn("NZ Supermarket Scraper Daily Plan", summary_text)
             self.assertIn("`freshchoice`", summary_text)
             self.assertIn("nelsoncity,queenstown", summary_text)
+
+
+class MultiChainCiPlanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.stores_by_chain = {
+            "freshchoice": load_stores(get_stores_file("freshchoice")),
+            "newworld": load_stores(get_stores_file("newworld")),
+        }
+        self.stores_files = {
+            "freshchoice": "stores/freshchoice.json",
+            "newworld": "stores/newworld.json",
+        }
+
+    def test_all_chains_build_independent_full_store_plans(self) -> None:
+        plan = build_multi_chain_plan(
+            self.stores_by_chain,
+            stores_files=self.stores_files,
+        )
+
+        self.assertEqual(plan["chain"], "both")
+        self.assertEqual(plan["chains"], ["freshchoice", "newworld"])
+        self.assertEqual(plan["mode"], "all")
+        self.assertEqual(plan["shard_count"], 40)
+        self.assertEqual(
+            plan["store_count"],
+            sum(len(stores) for stores in self.stores_by_chain.values()),
+        )
+        self.assertEqual(
+            [(item["chain"], item["store_count"], item["shard_count"]) for item in plan["plans"]],
+            [
+                ("freshchoice", len(self.stores_by_chain["freshchoice"]), 20),
+                ("newworld", len(self.stores_by_chain["newworld"]), 20),
+            ],
+        )
+        for item in plan["plans"]:
+            self.assertEqual(item["mode"], "all")
+            self.assertEqual(item["stores_arg"], "")
+            self.assertEqual(item["stores_file"], self.stores_files[item["chain"]])
+            self.assertEqual(item["shards"], list(range(20)))
+
+        matrix = build_scrape_matrix(plan["plans"])
+        self.assertEqual(len(matrix), 40)
+        self.assertEqual(
+            {(entry["chain"], entry["shard_index"]) for entry in matrix},
+            {
+                (chain, shard_index)
+                for chain in ("freshchoice", "newworld")
+                for shard_index in range(20)
+            },
+        )
+        for entry in matrix:
+            self.assertEqual(entry["shard_count"], 20)
+            self.assertEqual(entry["stores_arg"], "")
+            self.assertEqual(entry["max_aisles"], "")
+            self.assertEqual(entry["dry_run"], "false")
+
+    def test_specific_stores_match_each_chain_and_skip_chains_without_a_match(self) -> None:
+        stores_by_chain = {
+            "freshchoice": {
+                "shared": "FreshChoice Shared",
+                "fc_only": "FreshChoice Only",
+                "unused": "FreshChoice Unused",
+            },
+            "newworld": {
+                "shared": "New World Shared",
+                "nw_only": "New World Only",
+                "unused": "New World Unused",
+            },
+        }
+
+        plan = build_multi_chain_plan(
+            stores_by_chain,
+            input_stores="SHARED, nw_only, nw_only",
+        )
+
+        self.assertEqual(plan["chain"], "both")
+        self.assertEqual(plan["mode"], "specific")
+        self.assertEqual(plan["chains"], ["freshchoice", "newworld"])
+        self.assertEqual(plan["store_count"], 3)
+        self.assertEqual(plan["shard_count"], 2)
+        freshchoice, newworld = plan["plans"]
+        self.assertEqual(freshchoice["stores_arg"], "shared")
+        self.assertEqual(freshchoice["store_count"], 1)
+        self.assertEqual(newworld["stores_arg"], "shared,nw_only")
+        self.assertEqual(newworld["store_count"], 2)
+
+        matrix = build_scrape_matrix(plan["plans"])
+        self.assertEqual(
+            [(entry["chain"], entry["stores_arg"]) for entry in matrix],
+            [("freshchoice", "shared"), ("newworld", "shared,nw_only")],
+        )
+
+        only_newworld = build_multi_chain_plan(
+            stores_by_chain,
+            input_stores="nw_only",
+        )
+        self.assertEqual(only_newworld["chain"], "both")
+        self.assertEqual(only_newworld["chains"], ["newworld"])
+        self.assertEqual(
+            build_scrape_matrix(only_newworld["plans"])[0]["chain"],
+            "newworld",
+        )
+
+        with self.assertRaises(ValueError):
+            build_multi_chain_plan(stores_by_chain, input_stores="missing-slug")
+
+    def test_input_stores_takes_precedence_and_wildcard_selects_all_chains(self) -> None:
+        stores_by_chain = {
+            "freshchoice": {"fc_only": "FreshChoice Only"},
+            "newworld": {"nw_only": "New World Only"},
+        }
+
+        specific = build_multi_chain_plan(
+            stores_by_chain,
+            input_stores="fc_only",
+            var_stores="nw_only",
+        )
+        self.assertEqual([item["chain"] for item in specific["plans"]], ["freshchoice"])
+
+        all_stores = build_multi_chain_plan(
+            stores_by_chain,
+            input_stores="*",
+            var_stores="fc_only",
+        )
+        self.assertEqual(all_stores["mode"], "all")
+        self.assertEqual(all_stores["chains"], ["freshchoice", "newworld"])
+        self.assertEqual(all_stores["store_count"], 2)
+
+    def test_build_scrape_matrix_preserves_shard_plan_settings(self) -> None:
+        plans = [
+            {
+                "chain": "freshchoice",
+                "shards": [0, 1],
+                "shard_count": 2,
+                "stores_arg": "a,b",
+                "max_aisles": "2",
+                "dry_run": True,
+            },
+            {
+                "chain": "newworld",
+                "shards": [0],
+                "shard_count": 1,
+                "stores_arg": "",
+                "max_aisles": "",
+                "dry_run": True,
+            },
+        ]
+
+        self.assertEqual(
+            build_scrape_matrix(plans),
+            [
+                {
+                    "chain": "freshchoice",
+                    "shard_index": 0,
+                    "shard_count": 2,
+                    "stores_arg": "a,b",
+                    "max_aisles": "2",
+                    "dry_run": "true",
+                },
+                {
+                    "chain": "freshchoice",
+                    "shard_index": 1,
+                    "shard_count": 2,
+                    "stores_arg": "a,b",
+                    "max_aisles": "2",
+                    "dry_run": "true",
+                },
+                {
+                    "chain": "newworld",
+                    "shard_index": 0,
+                    "shard_count": 1,
+                    "stores_arg": "",
+                    "max_aisles": "",
+                    "dry_run": "true",
+                },
+            ],
+        )
+
+    def test_main_both_writes_chain_list_matrix_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            gh_output = tmp_path / "github_output.txt"
+            gh_summary = tmp_path / "github_summary.md"
+            env_updates = {
+                "INPUT_CHAIN": "both",
+                "VAR_CHAIN": "",
+                "INPUT_STORES": "",
+                "VAR_STORES": "",
+                "INPUT_SHARDS": "",
+                "VAR_SHARDS": "",
+                "INPUT_MAX_AISLES": "",
+                "INPUT_DRY_RUN": "false",
+                "STORES_FILE": "",
+                "GITHUB_OUTPUT": str(gh_output),
+                "GITHUB_STEP_SUMMARY": str(gh_summary),
+            }
+            buf = io.StringIO()
+            with patch.dict(os.environ, env_updates, clear=False), redirect_stdout(buf):
+                rc = ci_plan_main(["--chain", "both"])
+
+            self.assertEqual(rc, 0)
+            output = dict(
+                line.split("=", 1)
+                for line in gh_output.read_text(encoding="utf-8").splitlines()
+            )
+            self.assertEqual(output["chain"], "both")
+            self.assertEqual(json.loads(output["chains_json"]), ["freshchoice", "newworld"])
+            matrix = json.loads(output["scrape_matrix_json"])
+            self.assertEqual(len(matrix), 40)
+            self.assertEqual(
+                {entry["chain"] for entry in matrix},
+                {"freshchoice", "newworld"},
+            )
+            self.assertEqual(output["store_count"], "223")
+            self.assertEqual(output["shard_count"], "40")
+            self.assertEqual(output["stores_file"], "")
+
+            summary_text = gh_summary.read_text(encoding="utf-8")
+            self.assertIn("| Chain | Stores | Parallel Shards | Stores Filter |", summary_text)
+            self.assertIn("| `freshchoice` | All (74 stores) | 20 | `all` |", summary_text)
+            self.assertIn("| `newworld` | All (149 stores) | 20 | `all` |", summary_text)
+            self.assertIn("Total shards: 40", summary_text)
+
+    def test_main_accepts_all_chain_aliases_and_rejects_stores_file_override(self) -> None:
+        for alias in ("all", "*"):
+            with self.subTest(alias=alias):
+                buf = io.StringIO()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "GITHUB_OUTPUT": "",
+                            "GITHUB_STEP_SUMMARY": "",
+                            "STORES_FILE": "",
+                            "INPUT_STORES": "",
+                            "VAR_STORES": "",
+                            "INPUT_CHAIN": "",
+                            "VAR_CHAIN": "",
+                        },
+                        clear=False,
+                    ),
+                    redirect_stdout(buf),
+                ):
+                    self.assertEqual(ci_plan_main(["--chain", alias]), 0)
+                self.assertEqual(
+                    json.loads(buf.getvalue())["chains"],
+                    ["freshchoice", "newworld"],
+                )
+
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ, {"STORES_FILE": ""}, clear=False),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(stderr),
+        ):
+            rc = ci_plan_main(
+                ["--chain", "both", "--stores-file", str(STORES_FILE)]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot be used when scraping all chains", stderr.getvalue())
 
 
 class CliShardingAndMergeTests(unittest.TestCase):

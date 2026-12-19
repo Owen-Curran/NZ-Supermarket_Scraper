@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       chain:
-        description: "Supermarket chain to scrape (default: 'freshchoice' or SCRAPE_CHAIN variable)"
+        description: "Chain slug: freshchoice, newworld, or both (blank: SCRAPE_CHAIN, else both)"
         required: false
         default: ''
         type: string
       stores:
-        description: "Comma-separated store slugs, 'all' for all stores, or blank to use SCRAPE_STORES variable"
+        description: "Comma-separated store slugs, 'all', or blank for SCRAPE_STORES; both mode runs matching stores in each chain"
         required: false
         default: ''
         type: string
@@ -41,7 +41,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: nz-supermarket-scrape-${{ inputs.chain || vars.SCRAPE_CHAIN || 'freshchoice' }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true && 'dry-run' || 'live' }}
+  group: nz-supermarket-scrape-${{ inputs.chain || vars.SCRAPE_CHAIN || 'both' }}-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == true && 'dry-run' || 'live' }}
   cancel-in-progress: false
 
 jobs:
@@ -58,6 +58,8 @@ jobs:
       max_aisles: ${{ steps.matrix.outputs.max_aisles }}
       dry_run: ${{ steps.matrix.outputs.dry_run }}
       mode: ${{ steps.matrix.outputs.mode }}
+      chains_json: ${{ steps.matrix.outputs.chains_json }}
+      scrape_matrix_json: ${{ steps.matrix.outputs.scrape_matrix_json }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -74,16 +76,22 @@ jobs:
       - name: Refresh stores/<chain>.json if supported
         if: ${{ vars.SYNC_STORES != 'false' }}
         env:
-          INPUT_CHAIN: ${{ inputs.chain }}
-          VAR_CHAIN: ${{ vars.SCRAPE_CHAIN }}
+          CHAIN: ${{ inputs.chain || vars.SCRAPE_CHAIN || 'both' }}
         run: |
-          CHAIN="${INPUT_CHAIN:-${VAR_CHAIN:-freshchoice}}"
-          python -m src.main --chain "$CHAIN" --sync-stores || echo "::warning::Failed to refresh stores/${CHAIN}.json; using checked-in file"
+          if [ "${CHAIN,,}" = "both" ] || [ "${CHAIN,,}" = "all" ] || [ "$CHAIN" = "*" ]; then
+            CHAINS=(freshchoice newworld)
+          else
+            CHAINS=("$CHAIN")
+          fi
+          for target_chain in "${CHAINS[@]}"; do
+            python -m src.main --chain "$target_chain" --sync-stores \
+              || echo "::warning::Failed to refresh stores/${target_chain}.json; using checked-in file"
+          done
 
       - name: Build scrape matrix plan
         id: matrix
         env:
-          INPUT_CHAIN: ${{ inputs.chain }}
+          INPUT_CHAIN: ${{ inputs.chain || vars.SCRAPE_CHAIN || 'both' }}
           VAR_CHAIN: ${{ vars.SCRAPE_CHAIN }}
           INPUT_STORES: ${{ inputs.stores }}
           VAR_STORES: ${{ vars.SCRAPE_STORES }}
@@ -115,8 +123,8 @@ jobs:
       - name: Upload resolved stores file
         uses: actions/upload-artifact@v4
         with:
-          name: resolved-stores-${{ steps.matrix.outputs.chain }}
-          path: ${{ steps.matrix.outputs.stores_file }}
+          name: resolved-stores
+          path: stores/*.json
           retention-days: 1
 
   scrape:
@@ -126,7 +134,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard_index: ${{ fromJson(needs.plan.outputs.shards_json) }}
+        include: ${{ fromJson(needs.plan.outputs.scrape_matrix_json) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -134,7 +142,7 @@ jobs:
       - name: Download resolved stores file
         uses: actions/download-artifact@v4
         with:
-          name: resolved-stores-${{ needs.plan.outputs.chain }}
+          name: resolved-stores
           path: stores
 
       - name: Set up Python
@@ -213,12 +221,12 @@ jobs:
           SCRAPER_PROXY_PASSWORD: ${{ secrets.SCRAPER_PROXY_PASSWORD }}
           SCRAPER_ACCOUNT_EMAIL: ${{ secrets.SCRAPER_ACCOUNT_EMAIL }}
           SCRAPER_ACCOUNT_PASSWORD: ${{ secrets.SCRAPER_ACCOUNT_PASSWORD }}
-          CHAIN: ${{ needs.plan.outputs.chain }}
-          STORES_ARG: ${{ needs.plan.outputs.stores_arg }}
+          CHAIN: ${{ matrix.chain }}
+          STORES_ARG: ${{ matrix.stores_arg }}
           SHARD_INDEX: ${{ matrix.shard_index }}
-          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
-          MAX_AISLES: ${{ needs.plan.outputs.max_aisles }}
-          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+          SHARD_COUNT: ${{ matrix.shard_count }}
+          MAX_AISLES: ${{ matrix.max_aisles }}
+          DRY_RUN: ${{ matrix.dry_run }}
         run: |
           if [ "$SCRAPER_PROXY_SERVER" = "socks5://127.0.0.1:40000" ]; then
             unset SCRAPER_PROXY_USERNAME SCRAPER_PROXY_PASSWORD
@@ -244,19 +252,19 @@ jobs:
           xvfb-run -a --server-args="-screen 0 1600x1000x24" python "${args[@]}"
 
       - name: Upload shard index updates
-        if: ${{ always() && needs.plan.outputs.dry_run != 'true' }}
+        if: ${{ always() && matrix.dry_run != 'true' }}
         uses: actions/upload-artifact@v4
         with:
-          name: shard-index-${{ needs.plan.outputs.chain }}-${{ matrix.shard_index }}
-          path: out/shard-index-${{ needs.plan.outputs.chain }}-${{ matrix.shard_index }}.json
+          name: shard-index-${{ matrix.chain }}-${{ matrix.shard_index }}
+          path: out/shard-index-${{ matrix.chain }}-${{ matrix.shard_index }}.json
           if-no-files-found: ignore
           retention-days: 1
 
       - name: Upload dry-run outputs
-        if: ${{ always() && needs.plan.outputs.dry_run == 'true' }}
+        if: ${{ always() && matrix.dry_run == 'true' }}
         uses: actions/upload-artifact@v4
         with:
-          name: dry-run-shard-${{ matrix.shard_index }}
+          name: dry-run-${{ matrix.chain }}-shard-${{ matrix.shard_index }}
           path: out/
           if-no-files-found: ignore
           retention-days: 7
@@ -265,7 +273,7 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: challenge-diagnostics-${{ matrix.shard_index }}
+          name: challenge-diagnostics-${{ matrix.chain }}-${{ matrix.shard_index }}
           path: out/challenge-diagnostics/
           if-no-files-found: ignore
           retention-days: 7
@@ -275,6 +283,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.dry_run != 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        chain: ${{ fromJson(needs.plan.outputs.chains_json) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -285,7 +297,7 @@ jobs:
       - name: Download shard index artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: shard-index-${{ needs.plan.outputs.chain }}-*
+          pattern: shard-index-${{ matrix.chain }}-*
           path: shard-indexes
           merge-multiple: true
 
@@ -304,5 +316,5 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
-          CHAIN: ${{ needs.plan.outputs.chain }}
+          CHAIN: ${{ matrix.chain }}
         run: python -m src.main --chain "$CHAIN" --merge-index-dir shard-indexes

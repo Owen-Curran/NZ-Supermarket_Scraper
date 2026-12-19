@@ -70,20 +70,21 @@ In your GitHub repository, open **Settings → Secrets and variables → Actions
 
 ### 3. Switch easily between chains and stores
 
-Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_CHAIN`** / **`SCRAPE_STORES`**:
+Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_CHAIN`** / **`SCRAPE_STORES`**. Scheduled runs scrape both chains unless you opt into a single chain:
 
-- **Chain:** set `SCRAPE_CHAIN` to a registered chain slug (`freshchoice` by default, or `newworld`), or pass `chain` when running manually.
-- **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs from `stores/<chain>.json`, e.g. `nelsoncity,queenstown` (uses 1 runner automatically).
-- **All stores for the chain:** leave `SCRAPE_STORES` **blank/unset** or set it to `all` (automatically splits across 20 parallel shards and merges `stores/{chain}/index.json` at the end).
+- **Both chains (default):** leave `SCRAPE_CHAIN` unset, or set it (or the manual `chain` input) to `both`, `all`, or `*`. FreshChoice and New World each get their own shard matrix and their own index merge; the default matrix has 40 shards (20 per chain).
+- **One chain:** set `SCRAPE_CHAIN` to `freshchoice` or `newworld`, or pass that slug in the manual `chain` input. The manual input takes precedence over the repository variable.
+- **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs, e.g. `nelsoncity,queenstown`. In both-chains mode each slug is matched against each chain's registry: matching stores are scraped, chains without a match are skipped, and a shared slug such as `papakura` runs that branch in both chains. A slug not found in any selected chain fails the plan.
+- **All stores for the selected chain(s):** leave `SCRAPE_STORES` **blank/unset** or set it to `all` / `*`. Each selected chain is automatically split across up to 20 parallel shards, then each chain merges its own shard indexes into `stores/{chain}/index.json`.
 
 Optional repository variables you can set in the same place:
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `SCRAPE_CHAIN` | `freshchoice` | Target supermarket chain slug |
-| `SCRAPE_STORES` | *(unset = all)* | Comma-separated store slugs, or `all` / `*` |
-| `SCRAPE_SHARDS` | *(auto: 1 for <6 stores, up to 20 for 6+)* | Override parallel shard count (`1`–`20`) |
-| `SYNC_STORES` | `true` | Set to `false` to skip refreshing `stores/<chain>.json` before scraping |
+| `SCRAPE_CHAIN` | `both` | `freshchoice`, `newworld`, or `both` (`all` / `*` are aliases for both) |
+| `SCRAPE_STORES` | *(unset = all)* | Comma-separated store slugs, or `all` / `*`; in both mode, matched per chain |
+| `SCRAPE_SHARDS` | *(auto per chain: 1 for <6 stores, up to 20 for 6+)* | Override each chain's parallel shard count (`1`–`20`) |
+| `SYNC_STORES` | `true` | Set to `false` to skip refreshing `stores/<chain>.json` for the selected chain(s) before scraping |
 | `MIN_REQUEST_DELAY_SECONDS` | `1.2` | Minimum polite delay between page fetches |
 | `MAX_REQUEST_DELAY_SECONDS` | `2.5` | Maximum polite delay between page fetches |
 | `INTER_STORE_DELAY_SECONDS` | `15.0` | Delay between stores on the same shard |
@@ -102,13 +103,15 @@ Run a fast 1-store dry run from GitHub first:
    - `dry_run`: `true`
    - `max_aisles`: `2`
    - `use_warp`: checked
-3. Click **Run workflow**, wait ~1–2 minutes, and inspect the job logs and downloadable `dry-run-shard-0` artifact (`out/freshchoice/`) to verify items were parsed without `403`/`429` or challenge gates.
+3. Click **Run workflow**, wait ~1–2 minutes, and inspect the job logs and downloadable `dry-run-freshchoice-shard-0` artifact (`out/freshchoice/`) to verify items were parsed without `403`/`429` or challenge gates.
 
-Once that succeeds, you can trigger a live manual run (`dry_run: false`) or let the `0 13 * * *` daily cron run automatically.
+Once that succeeds, you can trigger a live manual run (`dry_run: false`) or let the `0 13 * * *` daily cron run automatically. The daily cron uses the default `both` selection, so it scrapes FreshChoice and New World in parallel. For a both-chains dry run from the Actions page, set `chain: both` (or leave it blank when `SCRAPE_CHAIN` is unset) and inspect the per-chain artifacts such as `dry-run-freshchoice-shard-0` and `dry-run-newworld-shard-0`. Challenge diagnostics and shard-index artifacts are also chain-scoped.
 
 For New World, use the same workflow with `chain: newworld` and a store such as
 `papakura`. It uses the public HTTPS API directly, so no browser challenge
-handling is needed for that chain.
+handling is needed for that chain. A both-chains specific-store run is also
+possible: `chain: both` and `stores: papakura` scrapes the Papakura branch in
+each chain that has it.
 
 By default, every scrape runner connects to free Cloudflare WARP and sends only the scraper traffic through WARP's local SOCKS5 proxy at `127.0.0.1:40000`. Scheduled runs use WARP automatically; untick `use_warp` for a manual run to use the fallback `SCRAPER_PROXY_SERVER` (or the runner's direct connection).
 
