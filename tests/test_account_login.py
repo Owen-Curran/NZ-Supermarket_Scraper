@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from typing import Any, List, Optional
 
-from src.scraper import MyfoodlinkScraper
+from src.scrapers.freshchoice import MyfoodlinkScraper
 
 
 class FakeLocator:

@@ -13,13 +13,26 @@ from typing import Any, Dict, List, Optional
 import boto3
 from botocore.exceptions import ClientError
 
-from src.config import BASE_DIR, DEFAULT_OUT_DIR
+from src.config import BASE_DIR, DEFAULT_CHAIN, DEFAULT_OUT_DIR, normalize_chain_name
 
 logger = logging.getLogger(__name__)
 
-STORE_KEY_TEMPLATE = "stores/{store_slug}.json.gz"
-INDEX_KEY = "stores/index.json"
+STORE_KEY_TEMPLATE = "stores/{chain}/{store_slug}.json.gz"
+INDEX_KEY_TEMPLATE = "stores/{chain}/index.json"
 CACHE_CONTROL_HEADER = "public, max-age=3600"
+
+
+def store_object_key(chain: str, store_slug: str) -> str:
+    """Build the R2 object key (`stores/{chain}/{storeSlug}.json.gz`) for a store snapshot."""
+    return STORE_KEY_TEMPLATE.format(
+        chain=normalize_chain_name(chain),
+        store_slug=store_slug,
+    )
+
+
+def index_object_key(chain: str) -> str:
+    """Build the R2 object key (`stores/{chain}/index.json`) for a chain index manifest."""
+    return INDEX_KEY_TEMPLATE.format(chain=normalize_chain_name(chain))
 
 
 def format_utc_iso(timestamp: Optional[datetime] = None) -> str:
@@ -36,9 +49,11 @@ def build_store_payload(
     store_slug: str,
     items: List[Dict[str, Any]],
     updated_at: Optional[str] = None,
+    chain: str = DEFAULT_CHAIN,
 ) -> Dict[str, Any]:
     """Build the canonical per-store snapshot payload."""
     return {
+        "chain": normalize_chain_name(chain),
         "storeSlug": store_slug,
         "updatedAt": updated_at or format_utc_iso(),
         "itemCount": len(items),
@@ -56,8 +71,9 @@ def merge_index_manifest(
     existing_manifest: Optional[Dict[str, Any]],
     updates: Dict[str, Dict[str, Any]],
     updated_at: str,
+    chain: str = DEFAULT_CHAIN,
 ) -> Dict[str, Any]:
-    """Merge updated store snapshot entries into the `stores/index.json` manifest."""
+    """Merge updated store snapshot entries into `stores/{chain}/index.json`."""
     stores_map: Dict[str, Dict[str, Any]] = {}
     if isinstance(existing_manifest, dict):
         raw_stores = existing_manifest.get("stores")
@@ -71,6 +87,7 @@ def merge_index_manifest(
 
     ordered = dict(sorted(stores_map.items()))
     return {
+        "chain": normalize_chain_name(chain),
         "updatedAt": updated_at,
         "storeCount": len(ordered),
         "stores": ordered,
@@ -82,14 +99,22 @@ def write_local_snapshot(
     items: List[Dict[str, Any]],
     out_dir: Path = DEFAULT_OUT_DIR,
     updated_at: Optional[str] = None,
+    chain: str = DEFAULT_CHAIN,
 ) -> tuple[Path, int, Dict[str, Any]]:
-    """Write a gzipped `.json.gz` store snapshot to `out/{storeSlug}.json.gz`."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Write a gzipped `.json.gz` store snapshot to `out/{chain}/{storeSlug}.json.gz`."""
+    normalized_chain = normalize_chain_name(chain)
+    chain_dir = out_dir / normalized_chain
+    chain_dir.mkdir(parents=True, exist_ok=True)
     ts = updated_at or format_utc_iso()
-    payload = build_store_payload(store_slug=store_slug, items=items, updated_at=ts)
+    payload = build_store_payload(
+        store_slug=store_slug,
+        items=items,
+        updated_at=ts,
+        chain=normalized_chain,
+    )
     compressed = compress_payload(payload)
 
-    target = out_dir / f"{store_slug}.json.gz"
+    target = chain_dir / f"{store_slug}.json.gz"
     target.write_bytes(compressed)
     return target, len(compressed), payload
 
@@ -98,11 +123,14 @@ def write_local_index(
     updates: Dict[str, Dict[str, Any]],
     out_dir: Path = DEFAULT_OUT_DIR,
     updated_at: Optional[str] = None,
+    chain: str = DEFAULT_CHAIN,
 ) -> Path:
-    """Merge and write local dry-run manifest to `out/index.json`."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Merge and write local dry-run manifest to `out/{chain}/index.json`."""
+    normalized_chain = normalize_chain_name(chain)
+    chain_dir = out_dir / normalized_chain
+    chain_dir.mkdir(parents=True, exist_ok=True)
     ts = updated_at or format_utc_iso()
-    index_path = out_dir / "index.json"
+    index_path = chain_dir / "index.json"
 
     existing: Optional[Dict[str, Any]] = None
     if index_path.exists():
@@ -111,13 +139,13 @@ def write_local_index(
         except (OSError, json.JSONDecodeError):
             existing = None
 
-    manifest = merge_index_manifest(existing, updates, ts)
+    manifest = merge_index_manifest(existing, updates, ts, chain=normalized_chain)
     index_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return index_path
 
 
 class R2Sync:
-    """Uploads gzipped per-store JSON snapshots and index manifest to Cloudflare R2."""
+    """Uploads gzipped per-store JSON snapshots and per-chain index manifests to Cloudflare R2."""
 
     def __init__(
         self,
@@ -126,6 +154,7 @@ class R2Sync:
         secret_access_key: Optional[str] = None,
         bucket_name: Optional[str] = None,
         s3_client: Any = None,
+        chain: str = DEFAULT_CHAIN,
     ) -> None:
         # Ensure .env is loaded even when R2Sync is instantiated directly in scripts/tests.
         if (BASE_DIR / ".env").exists():
@@ -140,6 +169,7 @@ class R2Sync:
         ).strip()
         self.bucket_name = (bucket_name or os.getenv("R2_BUCKET_NAME") or "").strip()
         self._client = s3_client
+        self.chain = normalize_chain_name(chain)
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -174,13 +204,20 @@ class R2Sync:
         store_slug: str,
         items: List[Dict[str, Any]],
         updated_at: Optional[str] = None,
+        chain: Optional[str] = None,
     ) -> tuple[str, int, str]:
-        """Compress and upload `stores/{storeSlug}.json.gz` to R2."""
+        """Compress and upload `stores/{chain}/{storeSlug}.json.gz` to R2."""
         client = self._get_client()
+        target_chain = normalize_chain_name(chain) if chain is not None else self.chain
         ts = updated_at or format_utc_iso()
-        payload = build_store_payload(store_slug=store_slug, items=items, updated_at=ts)
+        payload = build_store_payload(
+            store_slug=store_slug,
+            items=items,
+            updated_at=ts,
+            chain=target_chain,
+        )
         compressed = compress_payload(payload)
-        key = STORE_KEY_TEMPLATE.format(store_slug=store_slug)
+        key = store_object_key(target_chain, store_slug)
 
         client.put_object(
             Bucket=self.bucket_name,
@@ -191,7 +228,8 @@ class R2Sync:
             CacheControl=CACHE_CONTROL_HEADER,
         )
         logger.info(
-            "[%s] Uploaded %s (%d items, %d bytes gzipped) to R2 bucket '%s'.",
+            "[%s/%s] Uploaded %s (%d items, %d bytes gzipped) to R2 bucket '%s'.",
+            target_chain,
             store_slug,
             key,
             len(items),
@@ -200,11 +238,16 @@ class R2Sync:
         )
         return key, len(compressed), ts
 
-    def _fetch_existing_index(self) -> Optional[Dict[str, Any]]:
-        """Read existing `stores/index.json` from R2 if present."""
+    def _fetch_existing_index(
+        self,
+        chain: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Read existing `stores/{chain}/index.json` from R2 if present."""
         client = self._get_client()
+        target_chain = normalize_chain_name(chain) if chain is not None else self.chain
+        key = index_object_key(target_chain)
         try:
-            obj = client.get_object(Bucket=self.bucket_name, Key=INDEX_KEY)
+            obj = client.get_object(Bucket=self.bucket_name, Key=key)
         except ClientError as exc:
             code = str(exc.response.get("Error", {}).get("Code", ""))
             status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
@@ -222,28 +265,31 @@ class R2Sync:
         self,
         updates: Dict[str, Dict[str, Any]],
         updated_at: Optional[str] = None,
+        chain: Optional[str] = None,
     ) -> str:
-        """Merge updated store timestamps into `stores/index.json` and upload to R2."""
+        """Merge updated store timestamps into `stores/{chain}/index.json` and upload to R2."""
+        target_chain = normalize_chain_name(chain) if chain is not None else self.chain
+        key = index_object_key(target_chain)
         if not updates:
-            return INDEX_KEY
+            return key
 
         client = self._get_client()
         ts = updated_at or format_utc_iso()
-        existing = self._fetch_existing_index()
-        manifest = merge_index_manifest(existing, updates, ts)
+        existing = self._fetch_existing_index(chain=target_chain)
+        manifest = merge_index_manifest(existing, updates, ts, chain=target_chain)
         body = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
         client.put_object(
             Bucket=self.bucket_name,
-            Key=INDEX_KEY,
+            Key=key,
             Body=body,
             ContentType="application/json",
             CacheControl=CACHE_CONTROL_HEADER,
         )
         logger.info(
             "Uploaded %s (%d store(s) indexed) to R2 bucket '%s'.",
-            INDEX_KEY,
+            key,
             manifest["storeCount"],
             self.bucket_name,
         )
-        return INDEX_KEY
+        return key

@@ -19,7 +19,7 @@ from src.main import (
     resolve_target_stores,
     select_shard_stores,
 )
-from src.scraper import StoreScrapeResult
+from src.scrapers.base import StoreScrapeResult
 
 
 class ResolveTargetStoresTests(unittest.TestCase):
@@ -231,6 +231,8 @@ class CiPlanTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             output_text = gh_output.read_text(encoding="utf-8")
+            self.assertIn("chain=freshchoice", output_text)
+            self.assertIn("stores_file=stores/freshchoice.json", output_text)
             self.assertIn("shards_json=[0]", output_text)
             self.assertIn("shard_count=1", output_text)
             self.assertIn("stores_arg=nelsoncity,queenstown", output_text)
@@ -240,7 +242,8 @@ class CiPlanTests(unittest.TestCase):
             self.assertIn("mode=specific", output_text)
 
             summary_text = gh_summary.read_text(encoding="utf-8")
-            self.assertIn("FreshChoice Daily Scrape Plan", summary_text)
+            self.assertIn("NZ Supermarket Scraper Daily Plan", summary_text)
+            self.assertIn("`freshchoice`", summary_text)
             self.assertIn("nelsoncity,queenstown", summary_text)
 
 
@@ -272,13 +275,13 @@ class CliShardingAndMergeTests(unittest.TestCase):
 
             mock_r2 = MagicMock()
             mock_r2.upload_store_snapshot.return_value = (
-                "stores/nelsoncity.json.gz",
+                "stores/freshchoice/nelsoncity.json.gz",
                 123,
                 "2026-12-05T00:00:00Z",
             )
 
             with (
-                patch("src.main.MyfoodlinkScraper", return_value=mock_scraper),
+                patch("src.main.create_scraper", return_value=mock_scraper) as create_scraper_mock,
                 patch("src.main.R2Sync", return_value=mock_r2),
             ):
                 rc = cli_main(
@@ -297,6 +300,7 @@ class CliShardingAndMergeTests(unittest.TestCase):
                 )
 
             self.assertEqual(rc, 0)
+            create_scraper_mock.assert_called_once_with("freshchoice")
             mock_scraper.scrape_store.assert_called_once_with("nelsoncity", max_aisles=None)
             mock_r2.upload_store_snapshot.assert_called_once()
             mock_r2.upload_index_manifest.assert_not_called()
@@ -357,7 +361,7 @@ class CliShardingAndMergeTests(unittest.TestCase):
             index_out = tmp_path / "shard-index-1.json"
 
             with (
-                patch("src.main.MyfoodlinkScraper") as scraper_cls,
+                patch("src.main.create_scraper") as scraper_factory,
                 patch("src.main.R2Sync") as r2_cls,
             ):
                 rc = cli_main(
@@ -374,7 +378,7 @@ class CliShardingAndMergeTests(unittest.TestCase):
                 )
 
             self.assertEqual(rc, 0)
-            scraper_cls.assert_not_called()
+            scraper_factory.assert_not_called()
             r2_cls.assert_not_called()
             self.assertEqual(json.loads(index_out.read_text(encoding="utf-8")), {})
 
@@ -408,13 +412,13 @@ class CliShardingAndMergeTests(unittest.TestCase):
 
             mock_r2 = MagicMock()
             mock_r2.upload_store_snapshot.return_value = (
-                "stores/avondale.json.gz",
+                "stores/freshchoice/avondale.json.gz",
                 111,
                 "2026-12-19T00:00:00Z",
             )
 
             with (
-                patch("src.main.MyfoodlinkScraper", return_value=mock_scraper),
+                patch("src.main.create_scraper", return_value=mock_scraper),
                 patch("src.main.R2Sync", return_value=mock_r2),
                 self.assertRaises(KeyboardInterrupt),
             ):

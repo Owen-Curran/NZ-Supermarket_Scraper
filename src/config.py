@@ -1,9 +1,10 @@
-"""Configuration constants and loaders for the FreshChoice scraper."""
+"""Configuration constants and store loaders for NZ Supermarket scraper."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -13,7 +14,27 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
-STORES_FILE = BASE_DIR / "stores.json"
+DEFAULT_CHAIN = "freshchoice"
+STORES_DIR = BASE_DIR / "stores"
+_CHAIN_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def normalize_chain_name(chain: str) -> str:
+    """Validate and normalize a supermarket chain slug (e.g. 'freshchoice')."""
+    normalized = chain.strip().lower()
+    if not normalized or not _CHAIN_SLUG_RE.match(normalized):
+        raise ValueError(
+            f"Invalid chain name {chain!r}: must start with [a-z0-9] and contain only [a-z0-9_-]."
+        )
+    return normalized
+
+
+def get_stores_file(chain: str = DEFAULT_CHAIN) -> Path:
+    """Return the store registry JSON path (`stores/<chain>.json`) for a chain."""
+    return STORES_DIR / f"{normalize_chain_name(chain)}.json"
+
+
+STORES_FILE = get_stores_file(DEFAULT_CHAIN)
 DEFAULT_OUT_DIR = BASE_DIR / "out"
 
 BASKT_LOCATIONS_URL = os.getenv(
@@ -116,6 +137,14 @@ def load_stores(stores_path: Path = STORES_FILE) -> Dict[str, str]:
     raise ValueError(f"Unsupported stores.json format in {stores_path}")
 
 
+def load_chain_stores(
+    chain: str = DEFAULT_CHAIN,
+    stores_path: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Load storeSlug -> branchName mapping for a chain (or explicit path)."""
+    return load_stores(stores_path or get_stores_file(chain))
+
+
 def format_branch_name(slug: str, raw_name: str = "") -> str:
     """Format a FreshChoice branch display name from a location slug or API name."""
     cleaned_slug = slug.strip().lower()
@@ -175,8 +204,12 @@ def sync_stores_file(
     if not stores:
         raise ValueError(f"No active FreshChoice stores returned by {url}")
 
+    stores_path.parent.mkdir(parents=True, exist_ok=True)
     with stores_path.open("w", encoding="utf-8") as handle:
         json.dump(stores, handle, indent=2)
         handle.write("\n")
 
     return stores
+
+
+sync_freshchoice_stores_file = sync_stores_file

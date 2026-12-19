@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -12,7 +11,6 @@ import shutil
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlparse
@@ -45,10 +43,17 @@ from src.config import (
     STORE_URL_TEMPLATE,
 )
 
+from src.scrapers.base import (
+    BaseSupermarketScraper,
+    StoreScrapeResult,
+    build_search_tokens,
+    normalize_product,
+    parse_price,
+    stable_product_id,
+)
+
 logger = logging.getLogger(__name__)
 
-_PRICE_RE = re.compile(r"(?:\$|NZ\$)?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)")
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
 _SUFFIX_DUP_RE = re.compile(r"^(.+)-\d+$")
 _BACKOFF_STATUS_CODES = {403, 429}
 _CHALLENGE_STATUS_CODES = {403, 429, 503}
@@ -198,59 +203,6 @@ class StoreChallengeError(RuntimeError):
         )
 
 
-@dataclass
-class StoreScrapeResult:
-    """Summary of scraping a single FreshChoice store."""
-
-    store_slug: str
-    aisles_discovered: int = 0
-    aisles_crawled: int = 0
-    items: List[Dict[str, Any]] = field(default_factory=list)
-    backed_off: bool = False
-    backoff_status: Optional[int] = None
-    error: Optional[str] = None
-
-
-def build_search_tokens(title: str) -> List[str]:
-    """Return deduplicated lowercased alphanumeric tokens (len >= 2) for Firestore queries."""
-    tokens = [tok for tok in _TOKEN_RE.findall(title.lower()) if len(tok) >= 2]
-    return list(dict.fromkeys(tokens))
-
-
-def parse_price(raw_price: Any) -> Optional[float]:
-    """Parse a float price from strings like '$4.99' or numeric values."""
-    if raw_price is None or isinstance(raw_price, bool):
-        return None
-    if isinstance(raw_price, (int, float)):
-        return round(float(raw_price), 2)
-
-    text = str(raw_price).strip()
-    if not text:
-        return None
-    match = _PRICE_RE.search(text)
-    if not match:
-        return None
-    try:
-        return round(float(match.group(1).replace(",", "")), 2)
-    except ValueError:
-        return None
-
-
-def stable_product_id(
-    store_slug: str,
-    line_id: Optional[Any],
-    normalized_title: str,
-) -> str:
-    """Build `{storeSlug}_{id}` from data-line-content or SHA-256 of normalized title."""
-    if line_id is not None and str(line_id).strip():
-        cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(line_id).strip()).strip("-")
-        if cleaned:
-            return f"{store_slug}_{cleaned}"
-
-    digest = hashlib.sha256(normalized_title.encode("utf-8")).hexdigest()
-    return f"{store_slug}_{digest}"
-
-
 def _extract_line_id_from_tag(card: Tag) -> Optional[str]:
     """Extract `id` from Myfoodlink line attributes or card `id="line_<id>"`."""
     candidates: List[Tag] = [card]
@@ -330,37 +282,6 @@ def _extract_image_url(node: Tag, selectors: Sequence[str], base_url: str) -> st
             if cleaned and not cleaned.startswith("data:"):
                 return urljoin(base_url, cleaned) if base_url else cleaned
     return ""
-
-
-def normalize_product(
-    *,
-    store_slug: str,
-    title: str,
-    price: Optional[float],
-    line_id: Optional[Any] = None,
-    unit_text: str = "",
-    unit_price_text: str = "",
-    image_url: str = "",
-    base_url: str = "",
-) -> Optional[Dict[str, Any]]:
-    """Normalize extracted product fields into the canonical Firestore item schema."""
-    clean_title = " ".join(title.split()).strip()
-    if not clean_title or price is None:
-        return None
-
-    abs_image = ""
-    if image_url:
-        abs_image = urljoin(base_url, image_url.strip()) if base_url else image_url.strip()
-
-    return {
-        "id": stable_product_id(store_slug, line_id, clean_title),
-        "title": clean_title,
-        "price": float(price),
-        "unitText": " ".join(unit_text.split()).strip(),
-        "unitPriceText": " ".join(unit_price_text.split()).strip(),
-        "imageUrl": abs_image,
-        "searchTokens": build_search_tokens(clean_title),
-    }
 
 
 def _is_permitted_aisle_url(url: str) -> bool:
@@ -602,7 +523,7 @@ def _has_r18_age_gate(body: str) -> bool:
     return any(marker in lowered for marker in _R18_AGE_GATE_MARKERS)
 
 
-class MyfoodlinkScraper:
+class MyfoodlinkScraper(BaseSupermarketScraper):
     """Polite Patchright crawler for FreshChoice Myfoodlink sitemaps and `/aisles/` pages.
 
     A real Chrome profile is kept for the whole run so Cloudflare clearance
@@ -610,6 +531,8 @@ class MyfoodlinkScraper:
     default because Cloudflare's managed challenge detects stock headless
     Chromium; on display-less Linux hosts run the CLI under ``xvfb-run``.
     """
+
+    chain = "freshchoice"
 
     def __init__(
         self,
@@ -1250,7 +1173,7 @@ class MyfoodlinkScraper:
         max_aisles: Optional[int] = None,
     ) -> StoreScrapeResult:
         """Discover `/aisles/` URLs from `sitemap.xml` and parse product cards for one store."""
-        result = StoreScrapeResult(store_slug=store_slug)
+        result = StoreScrapeResult(store_slug=store_slug, chain=self.chain)
         base_url = self.store_base_url(store_slug)
         deduped: Dict[str, Dict[str, Any]] = {}
         context: Optional[BrowserContext] = None

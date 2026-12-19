@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from unittest.mock import Mock, patch
 
-from src.scraper import (
+from src.scrapers.freshchoice import (
     MyfoodlinkScraper,
     StoreBackoffError,
     StoreChallengeError,
@@ -373,7 +373,7 @@ class BrowserTempDirectoryTests(unittest.TestCase):
             }
 
             try:
-                with patch("src.scraper.sync_playwright", return_value=runner):
+                with patch("src.scrapers.freshchoice.sync_playwright", return_value=runner):
                     self.assertIs(scraper._ensure_context(), context)
 
                 self.assertEqual(set(observed_temp.values()), {directory})

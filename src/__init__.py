@@ -1,1 +1,1 @@
-"""FreshChoice Myfoodlink scraper package."""
+"""NZ Supermarket scraper package."""

@@ -1,12 +1,43 @@
-# FreshChoice Scraper
+# NZ Supermarket Scraper
 
-Patchright/Chrome crawler that scrapes FreshChoice Myfoodlink category/aisle pages and uploads gzipped per-store JSON snapshots (`stores/{storeSlug}.json.gz`) and a manifest (`stores/index.json`) to Cloudflare R2.
+Modular multi-chain New Zealand supermarket scraper that crawls per-store product catalogs and uploads gzipped per-store JSON snapshots (`stores/{chain}/{storeSlug}.json.gz`) and per-chain manifests (`stores/{chain}/index.json`) to Cloudflare R2.
+
+Currently registered chains:
+- `freshchoice` — FreshChoice (Myfoodlink storefront crawler via Patchright/Chrome; store registry in [`stores/freshchoice.json`](stores/freshchoice.json))
+
+---
+
+## Project Layout
+
+```text
+stores/
+  freshchoice.json        # storeSlug -> branchName map for FreshChoice
+src/
+  config.py               # Shared env config and per-chain store loaders
+  r2_sync.py              # Per-chain R2 uploads & local out/<chain>/ exports
+  main.py                 # Multi-chain CLI (--chain, --list-chains, sharding, merge)
+  ci_plan.py              # GitHub Actions matrix planner
+  scrapers/
+    __init__.py           # Chain registry (CHAINS, get_chain, create_scraper)
+    base.py               # BaseSupermarketScraper, StoreScrapeResult, normalizers
+    freshchoice.py        # FreshChoice Myfoodlink scraper implementation
+```
+
+---
+
+## Adding a New Supermarket Chain
+
+1. Create `src/scrapers/<chain>.py` with a subclass of `BaseSupermarketScraper` (from `src/scrapers/base.py`) implementing `scrape_store(self, store_slug, max_aisles=None) -> StoreScrapeResult`, using `normalize_product(...)` so snapshots match the canonical item schema (`id`, `title`, `price`, `unitText`, `unitPriceText`, `imageUrl`, `searchTokens`).
+2. Add `stores/<chain>.json` mapping `storeSlug` -> display branch name.
+3. Register the chain in `CHAINS` inside [`src/scrapers/__init__.py`](src/scrapers/__init__.py) (optionally providing a `sync_stores_fn` if the chain supports `--sync-stores`).
+
+Once registered, `--chain <chain>`, sharding, `--dry-run` (`out/<chain>/`), R2 uploads (`stores/<chain>/`), and CI matrix planning all work automatically.
 
 ---
 
 ## Automated Daily Cloud Runs (GitHub Actions)
 
-This repository includes [`.github/workflows/daily-scrape.yml`](.github/workflows/daily-scrape.yml), which runs automatically every day at **2:00 AM NZDT** (`0 13 * * *` UTC, which is **1:00 AM NZST** in winter) and supports parallel sharding without `stores/index.json` race conditions.
+This repository includes [`.github/workflows/daily-scrape.yml`](.github/workflows/daily-scrape.yml), which runs automatically every day at **2:00 AM NZDT** (`0 13 * * *` UTC, which is **1:00 AM NZST** in winter) and supports parallel sharding without `stores/{chain}/index.json` race conditions.
 
 ### 1. Push this project to GitHub
 
@@ -15,7 +46,7 @@ This repository includes [`.github/workflows/daily-scrape.yml`](.github/workflow
 ```powershell
 git init
 git add .
-git commit -m "Set up FreshChoice scraper with daily GitHub Actions workflow"
+git commit -m "Set up NZ Supermarket scraper with daily GitHub Actions workflow"
 git branch -M main
 git remote add origin https://github.com/<your-username>/<your-repo>.git
 git push -u origin main
@@ -23,38 +54,33 @@ git push -u origin main
 
 > **Public vs. Private repo minutes:**
 > - **Public repositories** get **unlimited free** GitHub Actions minutes on standard `ubuntu-latest` runners.
-> - **Private repositories** have **2,000 free minutes/month**. Scraping all 74 stores every day will likely exceed 2,000 minutes/month on a private repo, whereas scraping a few specific stores fits easily.
+> - **Private repositories** have **2,000 free minutes/month**. Scraping all ~74 FreshChoice stores every day will likely exceed 2,000 minutes/month on a private repo, whereas scraping a few specific stores fits easily.
 
 ### 2. Add Cloudflare R2 Secrets
 
-In your GitHub repository, open **Settings → Secrets and variables → Actions → Secrets** (`Repository secrets`) and add the same 4 values from your `.env` file:
+In your GitHub repository, open **Settings → Secrets and variables → Actions → Secrets** (`Repository secrets`) and add the 4 values from your `.env` file:
 
 - `R2_ACCOUNT_ID`
 - `R2_ACCESS_KEY_ID`
 - `R2_SECRET_ACCESS_KEY`
 - `R2_BUCKET_NAME`
 
-FreshChoice hides alcohol and tobacco categories behind an R18 date-of-birth gate until you sign in. To scrape those categories too, add a customer account **with its date of birth saved** and these two optional repository secrets:
+### 3. Switch easily between chains and stores
 
-- `SCRAPER_ACCOUNT_EMAIL`
-- `SCRAPER_ACCOUNT_PASSWORD`
+Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_CHAIN`** / **`SCRAPE_STORES`**:
 
-The scraper signs that account in once per store subdomain. If either secret is missing, or sign-in fails, the run still completes and simply skips the gated categories. The account credentials are only sent to FreshChoice's sign-in form.
-
-### 3. Switch easily between specific stores and all stores
-
-Open **Settings → Secrets and variables → Actions → Variables** (`Repository variables`) and set **`SCRAPE_STORES`**:
-
-- **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs from `stores.json`, e.g. `nelsoncity,queenstown` (uses 1 runner automatically).
-- **All ~74 stores:** leave `SCRAPE_STORES` **blank/unset** or set it to `all` (automatically splits across 20 parallel shards and merges `stores/index.json` at the end).
+- **Chain:** set `SCRAPE_CHAIN` to a registered chain slug (defaults to `freshchoice`), or pass `chain` when running manually.
+- **Specific stores only:** set `SCRAPE_STORES` to comma-separated slugs from `stores/<chain>.json`, e.g. `nelsoncity,queenstown` (uses 1 runner automatically).
+- **All stores for the chain:** leave `SCRAPE_STORES` **blank/unset** or set it to `all` (automatically splits across 20 parallel shards and merges `stores/{chain}/index.json` at the end).
 
 Optional repository variables you can set in the same place:
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
+| `SCRAPE_CHAIN` | `freshchoice` | Target supermarket chain slug |
 | `SCRAPE_STORES` | *(unset = all)* | Comma-separated store slugs, or `all` / `*` |
 | `SCRAPE_SHARDS` | *(auto: 1 for <6 stores, up to 20 for 6+)* | Override parallel shard count (`1`–`20`) |
-| `SYNC_STORES` | `true` | Set to `false` to skip refreshing `stores.json` from `baskt.nz` before scraping |
+| `SYNC_STORES` | `true` | Set to `false` to skip refreshing `stores/<chain>.json` before scraping |
 | `MIN_REQUEST_DELAY_SECONDS` | `1.2` | Minimum polite delay between page fetches |
 | `MAX_REQUEST_DELAY_SECONDS` | `2.5` | Maximum polite delay between page fetches |
 | `INTER_STORE_DELAY_SECONDS` | `15.0` | Delay between stores on the same shard |
@@ -64,15 +90,16 @@ Optional repository variables you can set in the same place:
 
 ### 4. Run a quick manual smoke test first
 
-FreshChoice runs behind Cloudflare, so run a fast 1-store dry run from GitHub first:
+Run a fast 1-store dry run from GitHub first:
 
-1. Go to **Actions → Daily FreshChoice Scrape → Run workflow**.
+1. Go to **Actions → Daily NZ Supermarket Scrape → Run workflow**.
 2. Set:
+   - `chain`: `freshchoice`
    - `stores`: `nelsoncity`
    - `dry_run`: `true`
    - `max_aisles`: `2`
    - `use_warp`: checked
-3. Click **Run workflow**, wait ~1–2 minutes, and inspect the job logs and downloadable `dry-run-shard-0` artifact to verify items were parsed without `403`/`429` or challenge gates.
+3. Click **Run workflow**, wait ~1–2 minutes, and inspect the job logs and downloadable `dry-run-shard-0` artifact (`out/freshchoice/`) to verify items were parsed without `403`/`429` or challenge gates.
 
 Once that succeeds, you can trigger a live manual run (`dry_run: false`) or let the `0 13 * * *` daily cron run automatically.
 
@@ -80,17 +107,26 @@ By default, every scrape runner connects to free Cloudflare WARP and sends only 
 
 ---
 
-## Cloudflare protection
+## FreshChoice Scraper Notes (Myfoodlink & Cloudflare)
 
-The scraper is configured to get through Cloudflare's managed challenge without a third-party CAPTCHA-solving service:
+### Age-restricted categories (R18)
+FreshChoice hides alcohol and tobacco categories behind an R18 date-of-birth gate until you sign in. To scrape those categories too, add a customer account **with its date of birth saved** and these two optional repository secrets:
+
+- `SCRAPER_ACCOUNT_EMAIL`
+- `SCRAPER_ACCOUNT_PASSWORD`
+
+The FreshChoice scraper signs that account in once per store subdomain. If either secret is missing, or sign-in fails, the run still completes and simply skips the gated categories. The account credentials are only sent to FreshChoice's sign-in form.
+
+### Cloudflare protection
+The FreshChoice scraper is configured to get through Cloudflare's managed challenge without a third-party CAPTCHA-solving service:
 
 - It uses [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python), a stealth-patched Playwright, with real Chrome by default.
 - Chrome runs **headed by default** (`SCRAPER_HEADLESS=false`). Plain headless Chromium was tested against FreshChoice and stayed on Cloudflare's "Just a moment..." page; a headed window passed with HTTP 200.
-- The browser profile and cookies now live for the whole run instead of being cleared before every request. The scraper also visits each storefront once to establish a normal session before requesting its sitemap.
-- The scraper keeps one tab open and reuses it for the whole run, so Cloudflare also sees a continuous browser session instead of a new tab for every aisle.
-- A `403` with `cf-mitigated: challenge` is no longer treated as an immediate store backoff. The scraper waits up to `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS`, lets Cloudflare's JavaScript run, and clicks a Turnstile checkbox if one appears. A stalled challenge is refreshed and the request is attempted up to 3 times total. Once a normal HTML challenge clears, the scraper uses that rendered page instead of issuing another request that could trigger a fresh challenge.
+- The browser profile and cookies live for the whole run instead of being cleared before every request. The scraper also visits each storefront once to establish a normal session before requesting its sitemap.
+- The scraper keeps one tab open and reuses it for the whole run, so Cloudflare sees a continuous browser session instead of a new tab for every aisle.
+- A `403` with `cf-mitigated: challenge` is not treated as an immediate store backoff. The scraper waits up to `CLOUDFLARE_CHALLENGE_TIMEOUT_SECONDS`, lets Cloudflare's JavaScript run, and clicks a Turnstile checkbox if one appears. A stalled challenge is refreshed and the request is attempted up to 3 times total. Once a normal HTML challenge clears, the scraper uses that rendered page instead of issuing another request that could trigger a fresh challenge.
 - After the browser session is established, the scraper also fetches same-host pages through Chrome with that session's cookies and browser-like `Accept` headers, avoiding unnecessary full navigations. It falls back to a normal navigation if that fetch is rejected or challenged. Sitemap XML is still retrieved as raw XML rather than Chrome's XML-viewer HTML.
-- Images, fonts, and other page resources are no longer blocked, giving Chrome a more natural request fingerprint.
+- Images, fonts, and other page resources are not blocked, giving Chrome a more natural request fingerprint.
 - GitHub Actions runs the headed browser under `xvfb-run`, so no physical display is required there.
 
 Cloudflare also scores IP reputation. If a datacenter runner or server keeps getting challenged, set a sticky residential/ISP proxy through the `SCRAPER_PROXY_*` variables in [`.env.example`](.env.example) (or the repository variable/secrets listed above).
@@ -111,7 +147,7 @@ Useful local overrides:
 On a display-less Linux host, run the headed browser under Xvfb:
 
 ```bash
-xvfb-run -a .venv/bin/python -m src.main --dry-run --store nelsoncity
+xvfb-run -a .venv/bin/python -m src.main --chain freshchoice --dry-run --store nelsoncity
 ```
 
 If Google Chrome is not installed, install Patchright's bundled fallback browser with `patchright install chromium`.
@@ -121,12 +157,15 @@ If Google Chrome is not installed, install Patchright's bundled fallback browser
 ## Local CLI Reference
 
 ```powershell
-# Dry run for a single store (writes to out/)
-.\.venv\Scripts\python.exe -m src.main --dry-run --store nelsoncity
+# List registered supermarket chains
+.\.venv\Scripts\python.exe -m src.main --list-chains
 
-# Scrape specific stores and upload to R2
-.\.venv\Scripts\python.exe -m src.main --store nelsoncity,queenstown
+# Dry run for a single store (writes to out/<chain>/)
+.\.venv\Scripts\python.exe -m src.main --chain freshchoice --dry-run --store nelsoncity
 
-# Refresh stores.json from baskt.nz
-.\.venv\Scripts\python.exe -m src.main --sync-stores
+# Scrape specific stores and upload to R2 (stores/<chain>/)
+.\.venv\Scripts\python.exe -m src.main --chain freshchoice --store nelsoncity,queenstown
+
+# Refresh stores/freshchoice.json from baskt.nz
+.\.venv\Scripts\python.exe -m src.main --chain freshchoice --sync-stores
 ```
