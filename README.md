@@ -149,7 +149,7 @@ Useful local overrides:
 | `SCRAPER_HEADLESS` | `false` | `true` runs without a visible window, but is more likely to be challenged |
 | `SCRAPER_BROWSER_CHANNEL` | `chrome` | Installed Google Chrome channel; falls back to bundled Chromium if unavailable |
 | `SCRAPER_USER_DATA_DIR` | temporary | Persist the Chrome profile (including clearance cookies) between local runs |
-| `SCRAPER_TEMP_DIR` | `.tmp` | Project-local directory for Patchright's browser temporary files |
+| `SCRAPER_TEMP_DIR` | `.tmp` locally; `/tmp` in CI | Directory for Patchright's browser temporary files; CI uses `/tmp` to keep Chrome's Unix socket path short |
 | `SCRAPER_PROXY_SERVER` | *(unset)* | Sticky proxy URL, e.g. `http://proxy.example.com:8080` |
 | `SCRAPER_PROXY_USERNAME` / `SCRAPER_PROXY_PASSWORD` | *(unset)* | Proxy authentication |
 | `SCRAPER_ACCOUNT_EMAIL` / `SCRAPER_ACCOUNT_PASSWORD` | *(unset)* | FreshChoice account used to unlock age-restricted categories (date of birth must be saved on the account) |

@@ -216,6 +216,9 @@ jobs:
           # Cloudflare's managed challenge blocks stock headless Chromium.
           # xvfb-run provides a real display for headed Chrome on the runner.
           SCRAPER_HEADLESS: 'false'
+          # Chrome's Unix socket path is limited to ~108 bytes. A temp directory
+          # inside the nested Actions workspace is too long for FreshChoice.
+          SCRAPER_TEMP_DIR: /tmp
           SCRAPER_PROXY_SERVER: ${{ (github.event_name != 'workflow_dispatch' || inputs.use_warp) && 'socks5://127.0.0.1:40000' || vars.SCRAPER_PROXY_SERVER }}
           SCRAPER_PROXY_USERNAME: ${{ secrets.SCRAPER_PROXY_USERNAME }}
           SCRAPER_PROXY_PASSWORD: ${{ secrets.SCRAPER_PROXY_PASSWORD }}
