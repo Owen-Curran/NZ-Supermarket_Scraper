@@ -12,7 +12,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup, Tag
@@ -47,6 +47,8 @@ from src.scrapers.base import (
     BaseSupermarketScraper,
     StoreScrapeResult,
     build_search_tokens,
+    merge_category_path,
+    normalize_category_path,
     normalize_product,
     parse_price,
     stable_product_id,
@@ -284,6 +286,146 @@ def _extract_image_url(node: Tag, selectors: Sequence[str], base_url: str) -> st
     return ""
 
 
+def _json_ld_nodes(value: Any) -> List[Mapping[str, Any]]:
+    """Flatten JSON-LD data, including ``@graph`` containers, into objects."""
+    if isinstance(value, list):
+        nodes: List[Mapping[str, Any]] = []
+        for entry in value:
+            nodes.extend(_json_ld_nodes(entry))
+        return nodes
+    if not isinstance(value, Mapping):
+        return []
+    nodes = [value]
+    graph = value.get("@graph")
+    if isinstance(graph, (list, Mapping)):
+        nodes.extend(_json_ld_nodes(graph))
+    return nodes
+
+
+def _strip_breadcrumb_prefixes(names: Sequence[str]) -> List[str]:
+    """Drop store/home/all-products breadcrumb entries, keeping category names."""
+    cleaned = [" ".join(str(name or "").split()).strip() for name in names]
+    cleaned = [name for name in cleaned if name]
+    for index, name in enumerate(cleaned):
+        if name.casefold() in {"all products", "browse"}:
+            cleaned = cleaned[index + 1 :]
+    return [
+        name
+        for name in cleaned
+        if name.casefold() not in {"all products", "browse", "home"}
+        and not re.fullmatch(r"home\s*[-–—|].*", name.casefold())
+    ]
+
+
+def extract_category_path_from_html(html_body: str) -> List[str]:
+    """Read the category breadcrumb trail from a Myfoodlink aisle page.
+
+    The page includes a schema.org ``BreadcrumbList`` such as
+    ``Home -> All Products -> Dairy & Eggs -> Eggs``. Only the category part is
+    returned, in root-to-leaf order.
+    """
+    soup = BeautifulSoup(html_body, "html.parser")
+    return _extract_category_path_from_soup(soup)
+
+
+def _extract_category_path_from_soup(soup: BeautifulSoup) -> List[str]:
+    json_ld_categories: List[List[str]] = []
+    json_ld_generic: List[List[str]] = []
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = script.string if script.string is not None else script.get_text()
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        for node in _json_ld_nodes(data):
+            raw_type = node.get("@type")
+            types = raw_type if isinstance(raw_type, list) else [raw_type]
+            if not any(str(value).casefold() == "breadcrumblist" for value in types):
+                continue
+            raw_elements = node.get("itemListElement")
+            if not isinstance(raw_elements, list):
+                continue
+
+            entries: List[Tuple[int, str, str]] = []
+            for index, element in enumerate(raw_elements):
+                if not isinstance(element, Mapping):
+                    continue
+                try:
+                    position = int(element.get("position", index))
+                except (TypeError, ValueError):
+                    position = index
+                item = element.get("item")
+                name = ""
+                url = ""
+                if isinstance(item, Mapping):
+                    name = " ".join(str(item.get("name") or "").split()).strip()
+                    url = str(item.get("@id") or item.get("url") or "")
+                elif isinstance(item, str):
+                    item_text = item.strip()
+                    if urlparse(item_text).scheme or item_text.startswith("/"):
+                        url = item_text
+                    else:
+                        name = " ".join(item_text.split())
+                if not name:
+                    name = " ".join(str(element.get("name") or "").split()).strip()
+                if not url:
+                    url = str(element.get("url") or element.get("@id") or "")
+                if name:
+                    entries.append((position, name, url))
+
+            entries.sort(key=lambda entry: entry[0])
+            names = [name for _position, name, _url in entries]
+            if not names:
+                continue
+            category_names = [
+                name
+                for _position, name, url in entries
+                if "/category/" in urlparse(url).path.lower()
+                or "/aisles/" in urlparse(url).path.lower()
+            ]
+            if category_names:
+                json_ld_categories.append(category_names)
+            else:
+                generic = _strip_breadcrumb_prefixes(names)
+                if generic:
+                    json_ld_generic.append(generic)
+
+    if json_ld_categories:
+        return json_ld_categories[0]
+    if json_ld_generic:
+        return json_ld_generic[0]
+
+    # Fallback for pages without JSON-LD: the visible Myfoodlink breadcrumb.
+    for selector in (
+        ".Breadcrumb__List .Breadcrumb__Item",
+        ".Breadcrumb__Item",
+        "nav[aria-label*='breadcrumb' i] li",
+        "nav[aria-label*='Breadcrumb'] li",
+    ):
+        elements = soup.select(selector)
+        if not elements:
+            continue
+        entries: List[Tuple[str, str]] = []
+        for element in elements:
+            name = " ".join(element.get_text(" ", strip=True).split()).strip()
+            if not name:
+                continue
+            link = element.find("a", href=True)
+            href = str(link.get("href") or "") if link else ""
+            entries.append((name, urlparse(href).path.lower()))
+        category_names = [
+            name
+            for name, path in entries
+            if "/category/" in path or "/aisles/" in path
+        ]
+        if category_names:
+            return category_names
+        names = _strip_breadcrumb_prefixes([name for name, _path in entries])
+        if names:
+            return names
+    return []
+
+
 def _is_permitted_aisle_url(url: str) -> bool:
     """Return True if a sitemap URL is a robots-permitted `/aisles/` or `/category/` listing."""
     parsed = urlparse(url)
@@ -405,11 +547,16 @@ def parse_products_from_html(
     html_body: str,
     store_slug: str,
     base_url: str,
+    category_path: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Parse Myfoodlink `.TalkerGrid__Item .talker` cards (with `.ProductDetail` fallback)."""
     soup = BeautifulSoup(html_body, "html.parser")
     results: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
+    if category_path is None:
+        page_category_path = _extract_category_path_from_soup(soup)
+    else:
+        page_category_path = normalize_category_path(category_path)
 
     talker_cards = soup.select(".TalkerGrid__Item .talker")
     for card in talker_cards:
@@ -441,6 +588,7 @@ def parse_products_from_html(
             unit_price_text=unit_price_text,
             image_url=image_url,
             base_url=base_url,
+            category_path=page_category_path,
         )
         if normalized and normalized["id"] not in seen_ids:
             seen_ids.add(normalized["id"])
@@ -476,6 +624,7 @@ def parse_products_from_html(
             unit_price_text=unit_price_text,
             image_url=image_url,
             base_url=base_url,
+            category_path=page_category_path,
         )
         if normalized and normalized["id"] not in seen_ids:
             seen_ids.add(normalized["id"])
@@ -1237,6 +1386,12 @@ class MyfoodlinkScraper(BaseSupermarketScraper):
                     html_body, store_slug=store_slug, base_url=final_url or base_url
                 )
                 for item in items:
+                    existing = deduped.get(item["id"])
+                    if existing is not None:
+                        item["categoryPath"] = merge_category_path(
+                            existing.get("categoryPath"),
+                            item.get("categoryPath"),
+                        )
                     deduped[item["id"]] = item
 
                 logger.info(

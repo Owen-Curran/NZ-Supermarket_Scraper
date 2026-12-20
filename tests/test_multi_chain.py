@@ -149,6 +149,7 @@ class BaseNormalizerTests(unittest.TestCase):
                 "unitText": "700g",
                 "unitPriceText": "$0.57/100g",
                 "imageUrl": "https://demo.test/img/bread.jpg",
+                "categoryPath": [],
                 "searchTokens": ["fresh", "bread"],
             },
         )

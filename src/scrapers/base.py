@@ -6,7 +6,7 @@ import hashlib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urljoin
 
 _PRICE_RE = re.compile(r"(?:\$|NZ\$)?\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)")
@@ -31,6 +31,51 @@ def build_search_tokens(title: str) -> List[str]:
     """Return deduplicated lowercased alphanumeric tokens (len >= 2) for queries."""
     tokens = [tok for tok in _TOKEN_RE.findall(title.lower()) if len(tok) >= 2]
     return list(dict.fromkeys(tokens))
+
+
+def normalize_category_path(category_path: Optional[Sequence[Any]] = None) -> List[str]:
+    """Return a clean list of category names from the root department to the leaf."""
+    if category_path is None:
+        return []
+    if isinstance(category_path, str):
+        raw_segments: Sequence[Any] = [category_path]
+    elif isinstance(category_path, (list, tuple)):
+        raw_segments = category_path
+    else:
+        return []
+
+    path: List[str] = []
+    for segment in raw_segments:
+        if segment is None:
+            continue
+        name = " ".join(str(segment).split()).strip()
+        if name:
+            path.append(name)
+    return path
+
+
+def merge_category_path(
+    existing: Optional[Sequence[Any]],
+    candidate: Optional[Sequence[Any]],
+) -> List[str]:
+    """Keep the existing path, replacing it only when the candidate is a deeper refinement.
+
+    A product can appear in several categories (including shallow department
+    listings and promotional aisles). A deeper path that starts with the
+    existing path is more specific and therefore preferred; otherwise the first
+    meaningful path is kept.
+    """
+    current = normalize_category_path(existing)
+    incoming = normalize_category_path(candidate)
+    if not incoming:
+        return current
+    if not current:
+        return incoming
+    if len(incoming) > len(current) and [
+        segment.casefold() for segment in incoming[: len(current)]
+    ] == [segment.casefold() for segment in current]:
+        return incoming
+    return current
 
 
 def parse_price(raw_price: Any) -> Optional[float]:
@@ -77,6 +122,7 @@ def normalize_product(
     unit_price_text: str = "",
     image_url: str = "",
     base_url: str = "",
+    category_path: Optional[Sequence[Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Normalize extracted product fields into the canonical snapshot item schema."""
     clean_title = " ".join(title.split()).strip()
@@ -94,6 +140,7 @@ def normalize_product(
         "unitText": " ".join(unit_text.split()).strip(),
         "unitPriceText": " ".join(unit_price_text.split()).strip(),
         "imageUrl": abs_image,
+        "categoryPath": normalize_category_path(category_path),
         "searchTokens": build_search_tokens(clean_title),
     }
 

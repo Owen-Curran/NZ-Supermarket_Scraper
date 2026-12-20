@@ -76,6 +76,7 @@ class NewWorldProductNormalizerTests(unittest.TestCase):
                 "imageUrl": (
                     "https://a.fsimg.co.nz/product/retail/fan/image/400x400/5010717.png"
                 ),
+                "categoryPath": [],
                 "searchTokens": [
                     "bluebird",
                     "originals",

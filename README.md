@@ -33,7 +33,7 @@ src/
 
 ## Adding a New Supermarket Chain
 
-1. Create `src/scrapers/<chain>.py` with a subclass of `BaseSupermarketScraper` (from `src/scrapers/base.py`) implementing `scrape_store(self, store_slug, max_aisles=None) -> StoreScrapeResult`, using `normalize_product(...)` so snapshots match the canonical item schema (`id`, `title`, `price`, `unitText`, `unitPriceText`, `imageUrl`, `searchTokens`).
+1. Create `src/scrapers/<chain>.py` with a subclass of `BaseSupermarketScraper` (from `src/scrapers/base.py`) implementing `scrape_store(self, store_slug, max_aisles=None) -> StoreScrapeResult`, using `normalize_product(...)` so snapshots match the canonical item schema (`id`, `title`, `price`, `unitText`, `unitPriceText`, `imageUrl`, `categoryPath`, `searchTokens`). `categoryPath` is a root-to-leaf array of category names and is `[]` when the category is unknown.
 2. Add `stores/<chain>.json` mapping `storeSlug` -> display branch name.
 3. Register the chain in `CHAINS` inside [`src/scrapers/__init__.py`](src/scrapers/__init__.py) (optionally providing a `sync_stores_fn` if the chain supports `--sync-stores`).
 
@@ -123,6 +123,9 @@ By default, every scrape runner connects to free Cloudflare WARP and sends only 
 
 ## FreshChoice Scraper Notes (Myfoodlink & Cloudflare)
 
+### Category paths
+FreshChoice items read `categoryPath` from the page's schema.org `BreadcrumbList` (with the visible breadcrumb as a fallback), dropping the store, home, and "All Products" entries. The stored path runs from the top-level department to the leaf category, for example `["Fridge, Deli & Eggs", "Eggs", "Free Range Eggs"]`. If the same product appears in several listings, the deeper refinement wins.
+
 ### Age-restricted categories (R18)
 FreshChoice hides alcohol and tobacco categories behind an R18 date-of-birth gate until you sign in. To scrape those categories too, add a customer account **with its date of birth saved** and these two optional repository secrets:
 
@@ -177,6 +180,11 @@ The New World scraper uses the same public guest catalogue API as
   active stores to `stores/newworld.json`. Slugs are the branch name without the
   `New World` prefix, spaces, or punctuation (for example, `New World Papakura`
   is `papakura`).
+- Each item's `categoryPath` comes from the product's API `categoryTrees`, ordered
+  from `level0` to the deepest level. When a product has several trees, the first
+  regular grocery tree is preferred over seasonal and promotional tiles. A
+  product without a tree falls back to its flat category fields or the path of
+  the department being crawled.
 - Each run obtains a short-lived guest bearer token from
   `POST https://www.newworld.co.nz/api/user/get-current-user`. The token is reused
   across requests, refreshed before expiry, and refreshed immediately on a `401`.
@@ -220,6 +228,11 @@ account or a browser.
   or punctuation (for example `PAK'nSAVE Cameron Road` is `cameronroad`). The API
   occasionally omits the banner apostrophe (`PAKnSAVE Wairau Road`); the display
   name is normalised to `PAK'nSAVE` either way.
+- Each item's `categoryPath` comes from the product's API `categoryTrees`, ordered
+  from `level0` to the deepest level. When a product has several trees, the first
+  regular grocery tree is preferred over seasonal and promotional tiles. A
+  product without a tree falls back to its flat category fields or the path of
+  the department being crawled.
 - Each run obtains a short-lived guest bearer token from
   `POST https://www.paknsave.co.nz/api/user/get-current-user`. The token is
   reused across requests, refreshed before expiry, and refreshed immediately on

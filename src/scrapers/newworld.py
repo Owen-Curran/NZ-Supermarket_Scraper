@@ -36,7 +36,13 @@ from src.config import (
     SCRAPER_PROXY_SERVER,
     SCRAPER_PROXY_USERNAME,
 )
-from src.scrapers.base import BaseSupermarketScraper, StoreScrapeResult, normalize_product
+from src.scrapers.base import (
+    BaseSupermarketScraper,
+    StoreScrapeResult,
+    merge_category_path,
+    normalize_category_path,
+    normalize_product,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -372,6 +378,7 @@ class NewWorldAPIClient:
                 "category0NI",
                 "category1NI",
                 "category2NI",
+                "categoryTrees",
             ],
             "facets": list(facets or []),
             "filters": filters,
@@ -505,6 +512,55 @@ def _image_url(product: Mapping[str, Any]) -> str:
     return ""
 
 
+def _category_tree_path(tree: Mapping[str, Any]) -> List[str]:
+    """Return the non-empty level0..levelN names from one API category tree."""
+    levels: List[Tuple[int, str]] = []
+    for key, value in tree.items():
+        match = re.fullmatch(r"level(\d+)", str(key))
+        if not match:
+            continue
+        name = _clean_text(value)
+        if name:
+            levels.append((int(match.group(1)), name))
+    levels.sort(key=lambda item: item[0])
+    return [name for _level, name in levels]
+
+
+def _category_path_from_product(product: Mapping[str, Any]) -> List[str]:
+    """Choose the product's primary grocery path from its API category trees.
+
+    ``categoryTrees`` starts with the regular store taxonomy, followed by
+    seasonal or promotional aisles. Prefer a non-promotional tree so an item
+    such as milk gets its grocery path rather than a Christmas tile.
+    """
+    raw_trees = product.get("categoryTrees")
+    if isinstance(raw_trees, Mapping):
+        raw_trees = [raw_trees]
+
+    paths: List[List[str]] = []
+    if isinstance(raw_trees, list):
+        for tree in raw_trees:
+            if not isinstance(tree, Mapping):
+                continue
+            path = _category_tree_path(tree)
+            if path:
+                paths.append(path)
+
+    if paths:
+        for path in paths:
+            if path[0].casefold() not in _PROMOTIONAL_TOP_LEVEL_CATEGORIES:
+                return path
+        return paths[0]
+
+    # Older responses may expose the same levels as flat category fields.
+    fallback: List[str] = []
+    for field in _CATEGORY_LEVEL_FIELDS:
+        name = _clean_text(product.get(field))
+        if name:
+            fallback.append(name)
+    return fallback
+
+
 def normalize_newworld_product(
     product: Mapping[str, Any],
     store_slug: str,
@@ -526,6 +582,7 @@ def normalize_newworld_product(
         unit_text=_unit_text(product),
         unit_price_text=_unit_price_text(product),
         image_url=_image_url(product),
+        category_path=_category_path_from_product(product),
     )
 
 
@@ -711,14 +768,26 @@ class NewWorldScraper(BaseSupermarketScraper):
         products: Sequence[Mapping[str, Any]],
         store_slug: str,
         collected: Dict[str, Dict[str, Any]],
+        category_path: Optional[Sequence[str]] = None,
     ) -> int:
         before = len(collected)
+        fallback_path = normalize_category_path(category_path)
         for product in products:
             if not isinstance(product, Mapping):
                 continue
             normalized = normalize_newworld_product(product, store_slug)
-            if normalized and normalized["id"] not in collected:
+            if not normalized:
+                continue
+            candidate_path = normalized["categoryPath"] or fallback_path
+            existing = collected.get(normalized["id"])
+            if existing is None:
+                if not normalized["categoryPath"] and candidate_path:
+                    normalized["categoryPath"] = list(candidate_path)
                 collected[normalized["id"]] = normalized
+            else:
+                existing["categoryPath"] = merge_category_path(
+                    existing.get("categoryPath"), candidate_path
+                )
         return len(collected) - before
 
     def _collect_all_pages(
@@ -729,6 +798,7 @@ class NewWorldScraper(BaseSupermarketScraper):
         collected: Dict[str, Dict[str, Any]],
         *,
         first_response: Optional[Mapping[str, Any]] = None,
+        category_path: Optional[Sequence[str]] = None,
     ) -> None:
         """Fetch every page of a query whose uncapped total is below the cap."""
         response: Mapping[str, Any] = (
@@ -739,7 +809,12 @@ class NewWorldScraper(BaseSupermarketScraper):
         page = 0
         total_pages = _as_nonnegative_int(response.get("totalPages"))
         while True:
-            self._add_products(response.get("products") or [], store_slug, collected)
+            self._add_products(
+                response.get("products") or [],
+                store_slug,
+                collected,
+                category_path=category_path,
+            )
             page += 1
             if page >= total_pages:
                 break
@@ -761,11 +836,17 @@ class NewWorldScraper(BaseSupermarketScraper):
         collected: Dict[str, Dict[str, Any]],
         *,
         first_response: Optional[Mapping[str, Any]] = None,
+        category_path: Optional[Sequence[str]] = None,
     ) -> None:
         """Best-effort collection for a still-capped leaf, partitioned by brand."""
         if first_response is None:
             first_response = self._search(store_id, filters, page=0)
-        self._add_products(first_response.get("products") or [], store_slug, collected)
+        self._add_products(
+            first_response.get("products") or [],
+            store_slug,
+            collected,
+            category_path=category_path,
+        )
 
         # Ask Algolia for the brand facet values so a very large leaf can be
         # split again without relying on an unsupported price range filter.
@@ -790,7 +871,12 @@ class NewWorldScraper(BaseSupermarketScraper):
                 self.result_cap,
             )
             self._collect_all_pages(
-                store_id, store_slug, filters, collected, first_response=first_response
+                store_id,
+                store_slug,
+                filters,
+                collected,
+                first_response=first_response,
+                category_path=category_path,
             )
             return
 
@@ -813,6 +899,7 @@ class NewWorldScraper(BaseSupermarketScraper):
                 brand_filters,
                 collected,
                 first_response=brand_response,
+                category_path=category_path,
             )
 
     def _crawl_category(
@@ -833,7 +920,10 @@ class NewWorldScraper(BaseSupermarketScraper):
             # the sample we already have, then partition by the next category
             # level so every child query has its own result budget.
             self._add_products(
-                first_response.get("products") or [], store_slug, collected
+                first_response.get("products") or [],
+                store_slug,
+                collected,
+                category_path=path,
             )
             if children:
                 logger.info(
@@ -859,6 +949,7 @@ class NewWorldScraper(BaseSupermarketScraper):
                     filters,
                     collected,
                     first_response=first_response,
+                    category_path=path,
                 )
             return
 
@@ -868,6 +959,7 @@ class NewWorldScraper(BaseSupermarketScraper):
             filters,
             collected,
             first_response=first_response,
+            category_path=path,
         )
 
     def _collect_supplemental_products(
